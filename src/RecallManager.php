@@ -7,19 +7,22 @@ namespace DefectiveCode\Recall;
 use Redis;
 use Throwable;
 use Swoole\Table;
+use Predis\Client;
 use RuntimeException;
 use ReflectionProperty;
 use Swoole\Http\Server;
+use Illuminate\Cache\CacheManager;
+use Illuminate\Redis\RedisManager;
 use Predis\Response\ErrorInterface;
 use Laravel\Octane\Swoole\WorkerState;
 use DefectiveCode\Recall\Cache\LocalCache;
 use DefectiveCode\Recall\Cache\RecallStore;
+use Illuminate\Contracts\Config\Repository;
+use Illuminate\Redis\Connections\Connection;
 use DefectiveCode\Recall\Cache\ArrayLocalCache;
 use DefectiveCode\Recall\Cache\SwooleTableCache;
 use DefectiveCode\Recall\Tracking\ClientTracker;
 use Illuminate\Contracts\Foundation\Application;
-use Illuminate\Redis\Connections\PredisConnection;
-use Illuminate\Redis\Connections\PhpRedisConnection;
 use DefectiveCode\Recall\Cache\SharedSwooleTableCache;
 use DefectiveCode\Recall\Redis\InvalidationSubscriber;
 use DefectiveCode\Recall\Contracts\LocalCacheInterface;
@@ -54,17 +57,21 @@ class RecallManager
             return $this->store;
         }
 
-        $redisStoreName = $this->app['config']['recall.redis_store'] ?? 'redis';
-        $redisStore = $this->app['cache']->store($redisStoreName)->getStore();
+        /** @var string $redisStoreName */
+        $redisStoreName = $this->app->make(Repository::class)->get('recall.redis_store') ?? 'redis';
+        $redisStore = $this->app->make(CacheManager::class)->store($redisStoreName)->getStore();
+
+        /** @var array{enabled?: bool, cache_prefixes?: array<string>} $config */
+        $config = [
+            'enabled' => $this->app->make(Repository::class)->get('recall.enabled') ?? true,
+            'cache_prefixes' => $this->app->make(Repository::class)->get('recall.cache_prefixes') ?? [],
+        ];
 
         $this->store = new RecallStore(
             redisStore: $redisStore,
             localCache: fn (): LocalCacheInterface => $this->getLocalCache(),
             manager: $this,
-            config: [
-                'enabled' => $this->app['config']['recall.enabled'] ?? true,
-                'cache_prefixes' => $this->app['config']['recall.cache_prefixes'] ?? [],
-            ],
+            config: $config,
         );
 
         return $this->store;
@@ -89,10 +96,19 @@ class RecallManager
         $this->activate();
         $this->queueMode = true;
         $this->tracker = null;
+
+        $config = $this->app->make(Repository::class);
+        /** @var int $defaultTtl */
+        $defaultTtl = $config->get('recall.local_cache.default_ttl') ?? 3600;
+        /** @var int $maxEntries */
+        $maxEntries = $config->get('recall.queue.max_entries') ?? 1000;
+        /** @var int $valueSize */
+        $valueSize = $config->get('recall.local_cache.value_size') ?? 8192;
+
         $this->localCache = new ArrayLocalCache([
-            'default_ttl' => (int) ($this->app['config']['recall.local_cache.default_ttl'] ?? 3600),
-            'max_entries' => (int) ($this->app['config']['recall.queue.max_entries'] ?? 1000),
-            'value_size' => (int) ($this->app['config']['recall.local_cache.value_size'] ?? 8192),
+            'default_ttl' => $defaultTtl,
+            'max_entries' => $maxEntries,
+            'value_size' => $valueSize,
         ]);
     }
 
@@ -131,7 +147,7 @@ class RecallManager
     {
         return $this->subscriber ??= new InvalidationSubscriber($this->getRedisConnectionConfig() + [
             'tracking_prefixes' => $this->broadcastsTracking()
-                ? $this->buildTrackingPrefixes($this->app['config']['recall.cache_prefixes'], $this->dataConnection())
+                ? $this->buildTrackingPrefixes($this->cachePrefixes(), $this->dataConnection())
                 : [],
         ]);
     }
@@ -142,8 +158,9 @@ class RecallManager
             return $this->localCache;
         }
 
-        $driver = $this->app['config']['recall.local_cache.driver'] ?? 'apcu';
-        $config = $this->app['config']['recall.local_cache'] ?? [];
+        $driver = $this->app->make(Repository::class)->get('recall.local_cache.driver') ?? 'apcu';
+        /** @var array{key_prefix?: string, default_ttl?: int, table_size?: int, value_size?: int} $config */
+        $config = $this->app->make(Repository::class)->get('recall.local_cache') ?? [];
 
         return $this->localCache = match ($driver) {
             'swoole' => $this->makeSwooleCache($config),
@@ -173,7 +190,7 @@ class RecallManager
     {
         if (
             ! ($config['shared'] ?? false)
-            || empty($this->app['config']['recall.cache_prefixes'])
+            || ! $this->broadcastsTracking()
             || ! $this->app->bound(Server::class)
             || ! class_exists(WorkerState::class)
         ) {
@@ -284,9 +301,12 @@ class RecallManager
      */
     protected function getRedisConnectionConfig(): array
     {
-        $redisStoreName = $this->app['config']['recall.redis_store'] ?? 'redis';
-        $connectionName = $this->app['config']["cache.stores.{$redisStoreName}.connection"] ?? 'default';
-        $redisConfig = $this->app['config']["database.redis.{$connectionName}"] ?? [];
+        /** @var string $redisStoreName */
+        $redisStoreName = $this->app->make(Repository::class)->get('recall.redis_store') ?? 'redis';
+        /** @var string $connectionName */
+        $connectionName = $this->app->make(Repository::class)->get("cache.stores.{$redisStoreName}.connection") ?? 'default';
+        /** @var array{host?: string, port?: int|string, password?: ?string, username?: ?string, database?: int|string, read_timeout?: float|int|string, timeout?: float|int|string, scheme?: string} $redisConfig */
+        $redisConfig = $this->app->make(Repository::class)->get("database.redis.{$connectionName}") ?? [];
 
         return [
             'host' => $redisConfig['host'] ?? '127.0.0.1',
@@ -301,8 +321,8 @@ class RecallManager
 
     protected function enableClientTracking(int $redirectId): void
     {
-        $connection = $this->dataConnection();
-        $client = $connection->client();
+        /** @var Redis|Client $client */
+        $client = $this->dataConnection()->client();
 
         $this->rawCommand($client, ['CLIENT', 'TRACKING', 'OFF']);
         $this->rawCommand($client, ['CLIENT', 'TRACKING', 'ON', 'REDIRECT', (string) $redirectId]);
@@ -332,39 +352,36 @@ class RecallManager
      * @param  array<string>  $cachePrefixes
      * @return array<string>
      */
-    protected function buildTrackingPrefixes(array $cachePrefixes, mixed $connection): array
+    protected function buildTrackingPrefixes(array $cachePrefixes, Connection $connection): array
     {
-        $fullPrefix = $this->getFullKeyPrefix($connection);
+        $fullPrefix = $this->store()->getFullPrefix($connection);
 
         return array_map(fn (string $prefix): string => $fullPrefix.$prefix, $cachePrefixes);
     }
 
-    protected function dataConnection(): mixed
+    protected function dataConnection(): Connection
     {
-        $redisStoreName = $this->app['config']['recall.redis_store'] ?? 'redis';
-        $connectionName = $this->app['config']["cache.stores.{$redisStoreName}.connection"] ?? 'default';
+        /** @var string $redisStoreName */
+        $redisStoreName = $this->app->make(Repository::class)->get('recall.redis_store') ?? 'redis';
+        /** @var string $connectionName */
+        $connectionName = $this->app->make(Repository::class)->get("cache.stores.{$redisStoreName}.connection") ?? 'default';
 
-        return $this->app['redis']->connection($connectionName);
+        return $this->app->make(RedisManager::class)->connection($connectionName);
     }
 
     protected function broadcastsTracking(): bool
     {
-        return ! empty($this->app['config']['recall.cache_prefixes']);
+        return $this->cachePrefixes() !== [];
     }
 
-    protected function getFullKeyPrefix(mixed $connection): string
+    /**
+     * @return array<string>
+     */
+    protected function cachePrefixes(): array
     {
-        $connectionPrefix = match (true) {
-            $connection instanceof PhpRedisConnection => $connection->client()->getOption(Redis::OPT_PREFIX) ?: '',
-            $connection instanceof PredisConnection => $connection->getOptions()->prefix ?: '',
-            default => '',
-        };
+        /** @var array<string> $cachePrefixes */
+        $cachePrefixes = $this->app->make(Repository::class)->get('recall.cache_prefixes') ?? [];
 
-        $redisStoreName = $this->app['config']['recall.redis_store'] ?? 'redis';
-        $storePrefix = $this->app['config']["cache.stores.{$redisStoreName}.prefix"]
-            ?? $this->app['config']['cache.prefix']
-            ?? '';
-
-        return $connectionPrefix.$storePrefix;
+        return $cachePrefixes;
     }
 }

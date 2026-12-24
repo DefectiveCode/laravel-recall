@@ -14,11 +14,13 @@ use Laravel\Octane\Events\WorkerStarting;
 use Laravel\Octane\Events\WorkerStopping;
 use Illuminate\Queue\Events\JobProcessing;
 use Laravel\Octane\Events\RequestReceived;
+use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Contracts\Foundation\Application;
 use DefectiveCode\Recall\Listeners\WarmConnections;
 use DefectiveCode\Recall\Listeners\CloseConnections;
 use DefectiveCode\Recall\Listeners\ProcessInvalidations;
 use DefectiveCode\Recall\Listeners\ProcessQueueInvalidations;
+use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Queue\Events\WorkerStopping as QueueWorkerStopping;
 
 class RecallServiceProvider extends ServiceProvider
@@ -55,7 +57,7 @@ class RecallServiceProvider extends ServiceProvider
 
     protected function registerOctaneTables(): void
     {
-        $config = $this->app['config'];
+        $config = $this->app->make(ConfigRepository::class);
 
         if (
             ! $config->get('recall.local_cache.shared', false)
@@ -99,22 +101,24 @@ class RecallServiceProvider extends ServiceProvider
 
     protected function registerOctaneListeners(): void
     {
-        if (! class_exists(RequestReceived::class) || ! ($this->app['config']['recall.enabled'] ?? true)) {
+        $config = $this->app->make(ConfigRepository::class);
+
+        if (! class_exists(RequestReceived::class) || ! ($config->get('recall.enabled') ?? true)) {
             return;
         }
 
         $this->app->make(RecallManager::class);
 
-        $events = $this->app['events'];
+        $events = $this->app->make(Dispatcher::class);
 
-        if ($this->app['config']['recall.listeners.warm'] ?? true) {
+        if ($config->get('recall.listeners.warm') ?? true) {
             $events->listen(WorkerStarting::class, WarmConnections::class);
         }
 
         $events->listen(RequestReceived::class, ProcessInvalidations::class);
         $events->listen(TaskReceived::class, ProcessInvalidations::class);
 
-        if ($this->app['config']['recall.listeners.tick'] ?? false) {
+        if ($config->get('recall.listeners.tick') ?? false) {
             $events->listen(TickReceived::class, ProcessInvalidations::class);
         }
 
@@ -123,13 +127,15 @@ class RecallServiceProvider extends ServiceProvider
 
     protected function registerQueueListeners(): void
     {
-        if (! ($this->app['config']['recall.enabled'] ?? true) || ! ($this->app['config']['recall.listeners.queue'] ?? true)) {
+        $config = $this->app->make(ConfigRepository::class);
+
+        if (! ($config->get('recall.enabled') ?? true) || ! ($config->get('recall.listeners.queue') ?? true)) {
             return;
         }
 
         $this->app->make(RecallManager::class);
 
-        $events = $this->app['events'];
+        $events = $this->app->make(Dispatcher::class);
 
         $events->listen(Looping::class, ProcessQueueInvalidations::class);
         $events->listen(JobProcessing::class, ProcessQueueInvalidations::class);
