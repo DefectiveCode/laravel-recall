@@ -201,9 +201,9 @@ class RecallManager
 
         $localCache = $this->getLocalCache();
 
-        if ($localCache instanceof SharedSwooleTableCache) {
-            $localCache->ignoreEarlierRows();
-        }
+        $localCache instanceof SharedSwooleTableCache
+            ? $localCache->ignoreEarlierRows()
+            : $localCache->flush();
     }
 
     public function processInvalidations(): void
@@ -213,11 +213,6 @@ class RecallManager
         if (! $this->trackingEnabled || ! $this->isConnected()) {
             $this->trackingEnabled = false;
             $this->enableTracking();
-
-            if (! $this->getLocalCache() instanceof SharedSwooleTableCache) {
-                $this->flushLocalCache();
-            }
-
             $this->getTracker()->clearPendingRequests();
         }
 

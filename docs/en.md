@@ -194,6 +194,9 @@ changes. This connection is separate from the one Laravel uses for reads and wri
 If the connection is lost, Recall reconnects the next time it checks for changes and stops using the values it cached
 before.
 
+When a worker starts or reconnects, it does not use values cached before it connected. With the APCu driver, this clears
+Recall's values for every worker that shares the same APCu memory.
+
 ### Redis Outages
 
 If Redis is unavailable, Recall reports the error once per worker for each outage, stops caching locally and tries to reconnect at the
