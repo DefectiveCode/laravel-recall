@@ -65,20 +65,23 @@ class InvalidationSubscriber
             return;
         }
 
-        if ($this->socket === null || $this->parser === null) {
+        $socket = $this->socket;
+        $parser = $this->parser;
+
+        if ($socket === null || $parser === null) {
             throw new ConnectionException('Not connected to Redis server');
         }
 
         $prefixes = $this->config['tracking_prefixes'] ?? [];
 
         if ($prefixes !== []) {
-            $this->enableBroadcastTracking($this->socket, $this->parser, $prefixes);
+            $this->enableBroadcastTracking($socket, $parser, $prefixes);
         }
 
         $command = $this->writer->subscribe(self::INVALIDATION_CHANNEL);
-        $this->socket->write($command);
+        $socket->write($command);
 
-        $reply = $this->parser->parse();
+        $reply = $parser->parse();
 
         if (! $this->isSubscribeConfirmation($reply)) {
             $detail = $reply instanceof Error ? $reply->getValue() : 'unexpected reply';
@@ -87,7 +90,7 @@ class InvalidationSubscriber
             throw new ConnectionException("Failed to subscribe to the invalidation channel: {$detail}");
         }
 
-        $this->socket->setNonBlocking();
+        $socket->setNonBlocking();
         $this->subscribed = true;
     }
 

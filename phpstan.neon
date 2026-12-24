@@ -6,3 +6,5 @@ parameters:
     paths:
         - src
         - tests
+    scanFiles:
+        - vendor/laravel/octane/bin/WorkerState.php

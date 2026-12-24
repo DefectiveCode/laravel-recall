@@ -26,7 +26,7 @@ class RecallManagerSharedCacheTest extends TestCase
         $this->configureShared(['users:']);
         $this->bindTables($this->dataTable(), $this->epochTable(64));
 
-        $this->assertInstanceOf(SharedSwooleTableCache::class, $this->app->make(RecallManager::class)->getLocalCache());
+        $this->assertInstanceOf(SharedSwooleTableCache::class, app()->make(RecallManager::class)->getLocalCache());
     }
 
     public function testItGetLocalCacheFallsBackToPerWorkerWithoutCachePrefixes(): void
@@ -34,7 +34,7 @@ class RecallManagerSharedCacheTest extends TestCase
         $this->configureShared([]);
         $this->bindTables($this->dataTable(), $this->epochTable(64));
 
-        $this->assertInstanceOf(SwooleTableCache::class, $this->app->make(RecallManager::class)->getLocalCache());
+        $this->assertInstanceOf(SwooleTableCache::class, app()->make(RecallManager::class)->getLocalCache());
     }
 
     public function testItGetLocalCacheFallsBackToPerWorkerWhenTheTablesDoNotExist(): void
@@ -42,28 +42,28 @@ class RecallManagerSharedCacheTest extends TestCase
         $this->configureShared(['users:']);
         $this->bindTables(null, null);
 
-        $this->assertInstanceOf(SwooleTableCache::class, $this->app->make(RecallManager::class)->getLocalCache());
+        $this->assertInstanceOf(SwooleTableCache::class, app()->make(RecallManager::class)->getLocalCache());
     }
 
     public function testItGetLocalCacheDerivesTheStripeCountFromTheLiveEpochTable(): void
     {
         $this->configureShared(['users:']);
-        $this->app['config']->set('recall.local_cache.epoch_stripes', 100000);
+        config()->set('recall.local_cache.epoch_stripes', 100000);
         $epochs = $this->epochTable(64);
         $this->bindTables($this->dataTable(), $epochs);
 
-        $this->app->make(RecallManager::class)->getLocalCache();
+        app()->make(RecallManager::class)->getLocalCache();
 
         $this->assertSame(intdiv($epochs->getSize(), 2), $epochs->count());
     }
 
     public function testItGetLocalCacheFallsBackToPerWorkerOutsideOctane(): void
     {
-        $this->app['config']->set('recall.local_cache.driver', 'swoole');
-        $this->app['config']->set('recall.local_cache.shared', true);
-        $this->app['config']->set('recall.cache_prefixes', ['users:']);
+        config()->set('recall.local_cache.driver', 'swoole');
+        config()->set('recall.local_cache.shared', true);
+        config()->set('recall.cache_prefixes', ['users:']);
 
-        $this->assertInstanceOf(SwooleTableCache::class, $this->app->make(RecallManager::class)->getLocalCache());
+        $this->assertInstanceOf(SwooleTableCache::class, app()->make(RecallManager::class)->getLocalCache());
     }
 
     /**
@@ -71,10 +71,10 @@ class RecallManagerSharedCacheTest extends TestCase
      */
     protected function configureShared(array $prefixes): void
     {
-        $this->app['config']->set('recall.local_cache.driver', 'swoole');
-        $this->app['config']->set('recall.local_cache.shared', true);
-        $this->app['config']->set('recall.cache_prefixes', $prefixes);
-        $this->app->bind(Server::class, fn () => null);
+        config()->set('recall.local_cache.driver', 'swoole');
+        config()->set('recall.local_cache.shared', true);
+        config()->set('recall.cache_prefixes', $prefixes);
+        app()->bind(Server::class, fn () => null);
     }
 
     protected function bindTables(?Table $data, ?Table $epochs): void
@@ -82,7 +82,7 @@ class RecallManagerSharedCacheTest extends TestCase
         $state = new WorkerState;
         $state->tables = array_filter(['recall' => $data, 'recall_epochs' => $epochs]);
 
-        $this->app->instance(WorkerState::class, $state);
+        app()->instance(WorkerState::class, $state);
     }
 
     protected function dataTable(): Table

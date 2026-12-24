@@ -7,6 +7,7 @@ namespace DefectiveCode\Recall\Tests\Cache;
 use Redis;
 use Mockery;
 use RuntimeException;
+use Mockery\MockInterface;
 use PHPUnit\Framework\TestCase;
 use Illuminate\Cache\RedisStore;
 use Illuminate\Contracts\Cache\Lock;
@@ -492,7 +493,7 @@ class RecallStoreTest extends TestCase
         $this->assertSame('v', $store->get('a'));
     }
 
-    protected function redisStoreWithPrefix(): RedisStore
+    protected function redisStoreWithPrefix(): RedisStore&MockInterface
     {
         $redisStore = Mockery::mock(RedisStore::class);
         $redisStore->shouldReceive('getPrefix')->andReturn('p:');
@@ -506,7 +507,7 @@ class RecallStoreTest extends TestCase
         return $redisStore;
     }
 
-    protected function activeManager(): RecallManager
+    protected function activeManager(): RecallManager&MockInterface
     {
         $manager = Mockery::mock(RecallManager::class);
         $manager->shouldReceive('isActive')->andReturn(true);

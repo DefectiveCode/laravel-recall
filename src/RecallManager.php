@@ -98,17 +98,17 @@ class RecallManager
         $this->tracker = null;
 
         $config = $this->app->make(Repository::class);
-        /** @var int $defaultTtl */
+        /** @var int|string $defaultTtl */
         $defaultTtl = $config->get('recall.local_cache.default_ttl') ?? 3600;
-        /** @var int $maxEntries */
+        /** @var int|string $maxEntries */
         $maxEntries = $config->get('recall.queue.max_entries') ?? 1000;
-        /** @var int $valueSize */
+        /** @var int|string $valueSize */
         $valueSize = $config->get('recall.local_cache.value_size') ?? 8192;
 
         $this->localCache = new ArrayLocalCache([
-            'default_ttl' => $defaultTtl,
-            'max_entries' => $maxEntries,
-            'value_size' => $valueSize,
+            'default_ttl' => (int) $defaultTtl,
+            'max_entries' => (int) $maxEntries,
+            'value_size' => (int) $valueSize,
         ]);
     }
 
@@ -159,7 +159,7 @@ class RecallManager
         }
 
         $driver = $this->app->make(Repository::class)->get('recall.local_cache.driver') ?? 'apcu';
-        /** @var array{key_prefix?: string, default_ttl?: int, table_size?: int, value_size?: int} $config */
+        /** @var array{key_prefix?: string, default_ttl?: int, table_size?: int, value_size?: int, shared?: bool, epoch_stripes?: int} $config */
         $config = $this->app->make(Repository::class)->get('recall.local_cache') ?? [];
 
         return $this->localCache = match ($driver) {
@@ -169,7 +169,7 @@ class RecallManager
     }
 
     /**
-     * @param  array<string, mixed>  $config
+     * @param  array{key_prefix?: string, default_ttl?: int, table_size?: int, value_size?: int, shared?: bool, epoch_stripes?: int}  $config
      */
     protected function makeSwooleCache(array $config): LocalCacheInterface
     {
@@ -183,8 +183,8 @@ class RecallManager
     }
 
     /**
-     * @param  array<string, mixed>  $config
-     * @return array{0: Table, 1: Table, 2: array<string, mixed>}|null
+     * @param  array{key_prefix?: string, default_ttl?: int, table_size?: int, value_size?: int, shared?: bool, epoch_stripes?: int}  $config
+     * @return array{0: Table, 1: Table, 2: array{key_prefix?: string, default_ttl?: int, table_size?: int, value_size?: int, shared?: bool, epoch_stripes?: int}}|null
      */
     protected function sharedTables(array $config): ?array
     {
@@ -197,6 +197,7 @@ class RecallManager
             return null;
         }
 
+        /** @var array<string, Table> $tables */
         $tables = $this->app->make(WorkerState::class)->tables ?? [];
         $data = $tables[RecallServiceProvider::DATA_TABLE] ?? null;
         $epochs = $tables[RecallServiceProvider::EPOCH_TABLE] ?? null;
@@ -205,8 +206,10 @@ class RecallManager
             return null;
         }
 
+        /** @var array<string, array{0: int, 1: int}> $columns */
         $columns = property_exists($data, 'columns') ? (new ReflectionProperty($data, 'columns'))->getValue($data) : [];
         $config['value_size'] = (int) ($columns['value'][1] ?? $config['value_size'] ?? 8192);
+        // @phpstan-ignore function.alreadyNarrowedType
         $config['epoch_stripes'] = intdiv(method_exists($epochs, 'getSize') ? $epochs->getSize() : 2 * (int) ($config['epoch_stripes'] ?? 1024), 2);
 
         return $config['epoch_stripes'] < 1 ? null : [$data, $epochs, $config];
@@ -273,7 +276,10 @@ class RecallManager
 
     protected function dataClient(): object
     {
-        return $this->dataConnection()->client();
+        /** @var Redis|Client $client */
+        $client = $this->dataConnection()->client();
+
+        return $client;
     }
 
     public function flushLocalCache(): void
@@ -329,6 +335,7 @@ class RecallManager
     }
 
     /**
+     * @param  Redis|Client  $client
      * @param  array<string>  $args
      */
     protected function rawCommand(object $client, array $args): void

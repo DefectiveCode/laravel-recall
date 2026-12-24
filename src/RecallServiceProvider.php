@@ -67,9 +67,17 @@ class RecallServiceProvider extends ServiceProvider
             return;
         }
 
-        $dataName = self::DATA_TABLE.':'.$config->get('recall.local_cache.table_size', 65536);
-        $epochName = self::EPOCH_TABLE.':'.((int) $config->get('recall.local_cache.epoch_stripes', 1024) * 2);
+        /** @var int|string $tableSize */
+        $tableSize = $config->get('recall.local_cache.table_size', 65536);
+        /** @var int|string $epochStripes */
+        $epochStripes = $config->get('recall.local_cache.epoch_stripes', 1024);
+        /** @var int|string $valueSize */
+        $valueSize = $config->get('recall.local_cache.value_size', 8192);
 
+        $dataName = self::DATA_TABLE.':'.$tableSize;
+        $epochName = self::EPOCH_TABLE.':'.((int) $epochStripes * 2);
+
+        /** @var array<string, array<string, string>> $tables */
         $tables = $config->get('octane.tables', []);
 
         foreach ($tables as $name => $columns) {
@@ -79,7 +87,7 @@ class RecallServiceProvider extends ServiceProvider
         }
 
         $tables[$dataName] = [
-            'value' => 'string:'.$config->get('recall.local_cache.value_size', 8192),
+            'value' => 'string:'.$valueSize,
             'expires_at' => 'int',
         ];
         $tables[$epochName] = ['epoch' => 'int'];

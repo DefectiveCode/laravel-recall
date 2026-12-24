@@ -8,10 +8,12 @@ use Mockery;
 use stdClass;
 use RuntimeException;
 use ReflectionProperty;
+use Mockery\MockInterface;
 use Illuminate\Cache\RedisStore;
 use Illuminate\Events\Dispatcher;
 use Illuminate\Contracts\Queue\Job;
 use Illuminate\Queue\Events\Looping;
+use Illuminate\Support\Facades\Event;
 use DefectiveCode\Recall\RecallManager;
 use Laravel\Octane\Events\TaskReceived;
 use Illuminate\Queue\Events\JobProcessing;
@@ -21,6 +23,7 @@ use DefectiveCode\Recall\Cache\ArrayLocalCache;
 use DefectiveCode\Recall\RecallServiceProvider;
 use DefectiveCode\Recall\Tracking\ClientTracker;
 use Illuminate\Contracts\Debug\ExceptionHandler;
+use Illuminate\Contracts\Foundation\Application;
 use DefectiveCode\Recall\Tracking\PendingRequest;
 use DefectiveCode\Recall\Redis\InvalidationSubscriber;
 use Mockery\Adapter\Phpunit\MockeryPHPUnitIntegration;
@@ -42,20 +45,20 @@ class QueueModeTest extends TestCase
         $localCache->shouldNotReceive('put');
         $localCache->shouldNotReceive('forget');
 
-        $store = new RecallStore($redisStore, $localCache, new RecallManager($this->app));
+        $store = new RecallStore($redisStore, $localCache, new RecallManager(app()));
 
         $this->assertSame('value', $store->get('key'));
         $this->assertTrue($store->put('key', 'new', 10));
     }
 
-    public function testItActivatesAndReturnsNullOnLooping(): void
+    public function testItActivatesOnLooping(): void
     {
         $manager = Mockery::mock(RecallManager::class);
         $manager->shouldReceive('activateForQueue')->once();
         $manager->shouldReceive('isQueueMode')->andReturn(true);
         $manager->shouldReceive('processInvalidations')->once();
 
-        $this->assertNull((new ProcessQueueInvalidations($manager))->handle(new Looping('redis', 'default')));
+        (new ProcessQueueInvalidations($manager))->handle(new Looping('redis', 'default'));
     }
 
     public function testItDrainsInvalidationsOnJobProcessingWhenActive(): void
@@ -80,8 +83,8 @@ class QueueModeTest extends TestCase
 
     public function testItUsesAnArrayLocalCacheInQueueMode(): void
     {
-        $this->app['config']->set('recall.queue.max_entries', 5);
-        $manager = new RecallManager($this->app);
+        config()->set('recall.queue.max_entries', 5);
+        $manager = new RecallManager(app());
 
         $this->assertFalse($manager->isActive());
 
@@ -94,7 +97,7 @@ class QueueModeTest extends TestCase
 
     public function testItDoesNotEnterQueueModeWhenAlreadyActive(): void
     {
-        $manager = new RecallManager($this->app);
+        $manager = new RecallManager(app());
         $manager->activate();
         $manager->activateForQueue();
 
@@ -118,7 +121,7 @@ class QueueModeTest extends TestCase
             $cache->forget('p:key');
         });
         $manager->shouldReceive('getTracker')->andReturn(
-            Mockery::mock(ClientTracker::class, function ($tracker): void {
+            Mockery::mock(ClientTracker::class, function (MockInterface $tracker): void {
                 $tracker->shouldReceive('registerPendingRequest')->andReturn(new PendingRequest('p:key'));
                 $tracker->shouldReceive('completePendingRequest')->andReturn(false);
             })
@@ -132,11 +135,11 @@ class QueueModeTest extends TestCase
 
     public function testItResetsQueueStateWhenThePidChanges(): void
     {
-        $manager = new RecallManager($this->app);
+        $manager = new RecallManager(app());
         $manager->activateForQueue();
 
         $pid = new ReflectionProperty(RecallManager::class, 'activePid');
-        $pid->setValue($manager, $pid->getValue($manager) + 1);
+        $pid->setValue($manager, getmypid() + 1);
 
         $this->assertFalse($manager->isActive());
         $this->assertFalse($manager->isQueueMode());
@@ -150,32 +153,32 @@ class QueueModeTest extends TestCase
     {
         $this->bootProviderWith(true, true);
 
-        $this->assertTrue($this->app['events']->hasListeners(Looping::class));
-        $this->assertTrue($this->app['events']->hasListeners(JobProcessing::class));
+        $this->assertTrue(Event::hasListeners(Looping::class));
+        $this->assertTrue(Event::hasListeners(JobProcessing::class));
     }
 
     public function testItDoesNotRegisterQueueListenersWhenQueueListenerIsOff(): void
     {
         $this->bootProviderWith(true, false);
 
-        $this->assertFalse($this->app['events']->hasListeners(Looping::class));
-        $this->assertFalse($this->app['events']->hasListeners(JobProcessing::class));
+        $this->assertFalse(Event::hasListeners(Looping::class));
+        $this->assertFalse(Event::hasListeners(JobProcessing::class));
     }
 
     public function testItDoesNotRegisterQueueListenersWhenRecallIsDisabled(): void
     {
         $this->bootProviderWith(false, true);
 
-        $this->assertFalse($this->app['events']->hasListeners(Looping::class));
+        $this->assertFalse(Event::hasListeners(Looping::class));
     }
 
     protected function bootProviderWith(bool $enabled, bool $queue): void
     {
-        $this->app['config']->set('recall.enabled', $enabled);
-        $this->app['config']->set('recall.listeners.queue', $queue);
-        $this->app->instance('events', new Dispatcher($this->app));
+        config()->set('recall.enabled', $enabled);
+        config()->set('recall.listeners.queue', $queue);
+        app()->instance('events', new Dispatcher(app()));
 
-        (new RecallServiceProvider($this->app))->boot();
+        (new RecallServiceProvider(app()))->boot();
     }
 
     public function testItDeactivatesAndStaysPassThroughWhenEnablingTrackingFails(): void
@@ -188,21 +191,18 @@ class QueueModeTest extends TestCase
 
         $handler = Mockery::mock(ExceptionHandler::class);
         $handler->shouldReceive('report')->once();
-        $this->app->instance(ExceptionHandler::class, $handler);
+        app()->instance(ExceptionHandler::class, $handler);
 
-        $this->assertNull((new ProcessQueueInvalidations($manager))->handle(new Looping('redis', 'default')));
+        (new ProcessQueueInvalidations($manager))->handle(new Looping('redis', 'default'));
     }
 
     public function testItFlushesAndReEnablesTrackingWhenTheSubscriberIsDisconnected(): void
     {
         $client = new stdClass;
-        $manager = $this->trackingManager($client);
-
         $subscriber = Mockery::mock(InvalidationSubscriber::class);
         $subscriber->shouldReceive('isConnected')->andReturn(false);
         $subscriber->shouldReceive('close')->once();
-        $this->setProperty($manager, 'subscriber', $subscriber);
-        $this->setProperty($manager, 'trackedClient', $client);
+        $manager = new TrackingManager(app(), $client, $subscriber, $client);
 
         $manager->processInvalidations();
 
@@ -212,13 +212,10 @@ class QueueModeTest extends TestCase
 
     public function testItFlushesAndReEnablesTrackingWhenTheDataClientIsReplaced(): void
     {
-        $manager = $this->trackingManager(new stdClass);
-
         $subscriber = Mockery::mock(InvalidationSubscriber::class);
         $subscriber->shouldReceive('isConnected')->andReturn(true);
         $subscriber->shouldReceive('close')->once();
-        $this->setProperty($manager, 'subscriber', $subscriber);
-        $this->setProperty($manager, 'trackedClient', new stdClass);
+        $manager = new TrackingManager(app(), new stdClass, $subscriber, new stdClass);
 
         $manager->processInvalidations();
 
@@ -229,72 +226,14 @@ class QueueModeTest extends TestCase
     public function testItDoesNotFlushWhenTrackingIsIntact(): void
     {
         $client = new stdClass;
-        $manager = $this->trackingManager($client);
-
         $subscriber = Mockery::mock(InvalidationSubscriber::class);
         $subscriber->shouldReceive('isConnected')->andReturn(true);
-        $this->setProperty($manager, 'subscriber', $subscriber);
-        $this->setProperty($manager, 'trackedClient', $client);
+        $manager = new TrackingManager(app(), $client, $subscriber, $client);
 
         $manager->processInvalidations();
 
         $this->assertSame(0, $manager->flushes);
         $this->assertSame(0, $manager->enables);
-    }
-
-    protected function trackingManager(object $client): RecallManager
-    {
-        $manager = new class($this->app, $client) extends RecallManager
-        {
-            public int $flushes = 0;
-
-            public int $enables = 0;
-
-            public function __construct($app, protected object $client)
-            {
-                parent::__construct($app);
-            }
-
-            public function getLocalCache(): LocalCacheInterface
-            {
-                $cache = Mockery::mock(LocalCacheInterface::class);
-                $cache->shouldReceive('flush')->andReturnUsing(function (): bool {
-                    $this->flushes++;
-
-                    return true;
-                });
-
-                return $cache;
-            }
-
-            public function getTracker(): ClientTracker
-            {
-                return Mockery::mock(ClientTracker::class, function ($tracker): void {
-                    $tracker->shouldReceive('clearPendingRequests');
-                    $tracker->shouldReceive('processInvalidations');
-                });
-            }
-
-            public function enableTracking(): void
-            {
-                $this->enables++;
-                $this->trackingEnabled = true;
-            }
-
-            protected function dataClient(): object
-            {
-                return $this->client;
-            }
-        };
-
-        $this->setProperty($manager, 'trackingEnabled', true);
-
-        return $manager;
-    }
-
-    protected function setProperty(object $object, string $name, mixed $value): void
-    {
-        (new ReflectionProperty(RecallManager::class, $name))->setValue($object, $value);
     }
 
     public function testItFlushesTheLocalCacheAfterRedisOnFlush(): void
@@ -329,7 +268,7 @@ class QueueModeTest extends TestCase
 
     public function testItReconnectsWithoutDataConnectionTrackingWhenOnlyTheSubscriberDies(): void
     {
-        $this->app['config']->set('recall.cache_prefixes', ['users:']);
+        config()->set('recall.cache_prefixes', ['users:']);
         $client = new stdClass;
 
         $subscriber = Mockery::mock(InvalidationSubscriber::class);
@@ -338,13 +277,13 @@ class QueueModeTest extends TestCase
         $subscriber->shouldReceive('connect')->once();
         $subscriber->shouldReceive('subscribe')->once();
 
-        $manager = new class($this->app, $client, $subscriber) extends RecallManager
+        $manager = new class(app(), $client, $subscriber) extends RecallManager
         {
             public int $flushes = 0;
 
             public int $dataTrackingCalls = 0;
 
-            public function __construct($app, protected object $client, protected InvalidationSubscriber $fake)
+            public function __construct(Application $app, protected object $client, protected InvalidationSubscriber $fake)
             {
                 parent::__construct($app);
                 $this->trackingEnabled = true;
@@ -358,7 +297,7 @@ class QueueModeTest extends TestCase
 
             public function getLocalCache(): LocalCacheInterface
             {
-                return Mockery::mock(LocalCacheInterface::class, function ($cache): void {
+                return Mockery::mock(LocalCacheInterface::class, function (MockInterface $cache): void {
                     $cache->shouldReceive('flush')->andReturnUsing(function (): bool {
                         $this->flushes++;
 
@@ -369,7 +308,7 @@ class QueueModeTest extends TestCase
 
             public function getTracker(): ClientTracker
             {
-                return Mockery::mock(ClientTracker::class, function ($tracker): void {
+                return Mockery::mock(ClientTracker::class, function (MockInterface $tracker): void {
                     $tracker->shouldReceive('clearPendingRequests');
                     $tracker->shouldReceive('processInvalidations');
                 });
@@ -410,9 +349,9 @@ class QueueModeTest extends TestCase
             }
         };
 
-        $manager = new class($this->app, $client) extends RecallManager
+        $manager = new class(app(), $client) extends RecallManager
         {
-            public function __construct($app, protected object $fake)
+            public function __construct(Application $app, protected object $fake)
             {
                 parent::__construct($app);
             }
@@ -422,17 +361,9 @@ class QueueModeTest extends TestCase
                 $this->enableClientTracking($id);
             }
 
-            protected function dataConnection(): mixed
+            protected function dataConnection(): Connection
             {
-                return new class($this->fake)
-                {
-                    public function __construct(protected object $client) {}
-
-                    public function client(): object
-                    {
-                        return $this->client;
-                    }
-                };
+                return Mockery::mock(Connection::class, ['client' => $this->fake]);
             }
         };
 
@@ -446,15 +377,18 @@ class QueueModeTest extends TestCase
     {
         $client = new class
         {
+            /**
+             * @param  array<string>  $args
+             */
             public function executeRaw(array $args): bool
             {
                 return false;
             }
         };
 
-        $manager = new class($this->app, $client) extends RecallManager
+        $manager = new class(app(), $client) extends RecallManager
         {
-            public function __construct($app, protected object $fake)
+            public function __construct(Application $app, protected object $fake)
             {
                 parent::__construct($app);
             }
@@ -464,17 +398,9 @@ class QueueModeTest extends TestCase
                 $this->enableClientTracking($id);
             }
 
-            protected function dataConnection(): mixed
+            protected function dataConnection(): Connection
             {
-                return new class($this->fake)
-                {
-                    public function __construct(protected object $client) {}
-
-                    public function client(): object
-                    {
-                        return $this->client;
-                    }
-                };
+                return Mockery::mock(Connection::class, ['client' => $this->fake]);
             }
         };
 
@@ -493,7 +419,7 @@ class QueueModeTest extends TestCase
 
         $handler = Mockery::mock(ExceptionHandler::class);
         $handler->shouldReceive('report')->once();
-        $this->app->instance(ExceptionHandler::class, $handler);
+        app()->instance(ExceptionHandler::class, $handler);
 
         $listener = new ProcessQueueInvalidations($manager);
         $listener->handle(new Looping('redis', 'default'));
@@ -504,12 +430,12 @@ class QueueModeTest extends TestCase
     {
         $this->bootProviderWith(true, true);
 
-        $this->assertTrue($this->app['events']->hasListeners(TaskReceived::class));
+        $this->assertTrue(Event::hasListeners(TaskReceived::class));
     }
 
     public function testItDoesNotDeactivateAnOctaneWorkerOnJobProcessing(): void
     {
-        $manager = new RecallManager($this->app);
+        $manager = new RecallManager(app());
         $manager->activate();
 
         (new ProcessQueueInvalidations($manager))->handle(new JobProcessing('sync', Mockery::mock(Job::class)));

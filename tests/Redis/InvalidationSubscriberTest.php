@@ -229,12 +229,14 @@ class InvalidationSubscriberTest extends TestCase
     }
 
     /**
-     * @param  array<string, mixed>  $config
+     * @param  array{tracking_prefixes?: array<string>}  $config
      * @return resource
      */
     protected function attachSocket(array $config)
     {
-        [$local, $peer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        /** @var array{resource, resource} $pair */
+        $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$local, $peer] = $pair;
 
         $socket = new StreamSocket('127.0.0.1', 6379);
         (new ReflectionProperty(StreamSocket::class, 'socket'))->setValue($socket, $local);

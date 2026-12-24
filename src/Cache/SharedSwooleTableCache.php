@@ -32,7 +32,10 @@ class SharedSwooleTableCache implements FencedLocalCache
         $this->stripes = max(1, $config['epoch_stripes'] ?? 1024);
 
         for ($stripe = 0; $stripe < $this->stripes; $stripe++) {
-            if (@$this->epochs->incr((string) $stripe, 'epoch', 0) === false) {
+            /** @var int|false $epoch */
+            $epoch = @$this->epochs->incr((string) $stripe, 'epoch', 0);
+
+            if ($epoch === false) {
                 throw new LocalCacheException('The recall_epochs table is too small for the configured epoch_stripes.');
             }
         }
@@ -41,6 +44,7 @@ class SharedSwooleTableCache implements FencedLocalCache
     public function get(string $key): mixed
     {
         $hashedKey = $this->hashKey($key);
+        /** @var array{value: string, expires_at: int}|false $row */
         $row = $this->table->get($hashedKey);
 
         if ($row === false) {
@@ -111,6 +115,7 @@ class SharedSwooleTableCache implements FencedLocalCache
         $keysToDelete = [];
 
         foreach ($this->table as $key => $row) {
+            /** @var string $key */
             $keysToDelete[] = $key;
         }
 
@@ -123,9 +128,10 @@ class SharedSwooleTableCache implements FencedLocalCache
 
     protected function epoch(string $stripe): int
     {
+        /** @var int|false $epoch */
         $epoch = $this->epochs->get($stripe, 'epoch');
 
-        return $epoch === false ? 0 : (int) $epoch;
+        return $epoch === false ? 0 : $epoch;
     }
 
     protected function stripe(string $hashedKey): string

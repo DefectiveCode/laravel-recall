@@ -174,7 +174,7 @@ class SharedSwooleTableCacheTest extends TestCase
     }
 
     /**
-     * @param  array<string, mixed>  $config
+     * @param  array{epoch_stripes?: int}  $config
      */
     protected function cache(array $config = []): SharedSwooleTableCache
     {

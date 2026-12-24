@@ -89,9 +89,11 @@ class ArrayLocalCacheTest extends TestCase
 
         $cache->put('key', $object);
         $object->value = 2;
-        $cache->get('key')->value = 3;
+        /** @var stdClass $copy */
+        $copy = $cache->get('key');
+        $copy->value = 3;
 
-        $this->assertSame(1, $cache->get('key')->value);
+        $this->assertEquals((object) ['value' => 1], $cache->get('key'));
     }
 
     public function testItSkipsValuesLargerThanTheValueSize(): void

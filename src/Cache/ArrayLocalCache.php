@@ -56,7 +56,7 @@ class ArrayLocalCache implements LocalCacheInterface
         }
 
         while (count($this->entries) >= $this->maxEntries) {
-            unset($this->entries[array_key_first($this->entries)]);
+            unset($this->entries[(string) array_key_first($this->entries)]);
         }
 
         $this->entries[$key] = [$serialized, time() + ($ttl > 0 ? $ttl : $this->defaultTtl)];

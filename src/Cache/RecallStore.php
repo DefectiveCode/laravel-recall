@@ -31,6 +31,7 @@ class RecallStore implements LockProvider, Store
     protected RedisStore $redisStore;
 
     /**
+     * @param  LocalCacheInterface|(Closure(): LocalCacheInterface)  $localCache
      * @param  array{enabled?: bool, cache_prefixes?: array<string>}  $config
      */
     public function __construct(
