@@ -75,7 +75,7 @@ class RecallManagerTest extends TestCase
 
     public function testGetSubscriberReturnsInstance(): void
     {
-        $this->configureRedis();
+        $this->configurePredis('');
 
         $manager = app()->make(RecallManager::class);
         $subscriber = $manager->getSubscriber();
@@ -85,7 +85,7 @@ class RecallManagerTest extends TestCase
 
     public function testGetSubscriberLazyInitialization(): void
     {
-        $this->configureRedis();
+        $this->configurePredis('');
 
         $manager = app()->make(RecallManager::class);
 
@@ -129,7 +129,7 @@ class RecallManagerTest extends TestCase
 
     public function testGetTrackerReturnsClientTracker(): void
     {
-        $this->configureRedis();
+        $this->configurePredis('');
 
         $manager = app()->make(RecallManager::class);
         $tracker = $manager->getTracker();
@@ -139,7 +139,7 @@ class RecallManagerTest extends TestCase
 
     public function testGetTrackerLazyInitialization(): void
     {
-        $this->configureRedis();
+        $this->configurePredis('');
 
         $manager = app()->make(RecallManager::class);
 

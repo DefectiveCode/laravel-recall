@@ -329,7 +329,8 @@ $manager->disconnect();
 ## Worker Request Limits
 
 Laravel Octane cycles workers after a configurable number of requests to prevent memory leaks. When a worker cycles, a
-per-worker Swoole Table is cleared, and with a shared table the new worker re-reads each key once. Increasing this limit allows Recall's local cache to persist longer, improving cache hit rates.
+per-worker Swoole Table is cleared, and with a shared table the new worker re-reads each key once. Increasing this limit
+allows Recall's local cache to persist longer, improving cache hit rates.
 
 In your `config/octane.php`:
 
