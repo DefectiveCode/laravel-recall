@@ -535,7 +535,7 @@ class RecallStoreTest extends TestCase
         $redisStore->shouldReceive('get')->with('key')->once()->andReturn('value');
 
         $manager = Mockery::mock(RecallManager::class, ['isActive' => true, 'isQueueMode' => true]);
-        $manager->shouldReceive('processQueueInvalidations')->once()->andReturn(false);
+        $manager->shouldReceive('tryProcessInvalidations')->once()->andReturn(false);
 
         $this->assertSame('value', (new RecallStore($redisStore, $this->unusedLocalCache(), $manager))->get('key'));
     }
@@ -549,7 +549,7 @@ class RecallStoreTest extends TestCase
         $cache->put('p:key', 'stale');
 
         $manager = Mockery::mock(RecallManager::class, ['isActive' => true, 'isQueueMode' => true]);
-        $manager->shouldReceive('processQueueInvalidations')->once()->andReturnUsing(fn (): bool => $cache->forget('p:key'));
+        $manager->shouldReceive('tryProcessInvalidations')->once()->andReturnUsing(fn (): bool => $cache->forget('p:key'));
         $manager->shouldReceive('getTracker')->andReturn(new ClientTracker(Mockery::mock(InvalidationSubscriber::class), $cache));
 
         $this->assertSame('fresh', (new RecallStore($redisStore, $cache, $manager))->get('key'));

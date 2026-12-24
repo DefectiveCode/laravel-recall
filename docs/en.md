@@ -194,6 +194,32 @@ changes. This connection is separate from the one Laravel uses for reads and wri
 If the connection is lost, Recall reconnects the next time it checks for changes and stops using the values it cached
 before.
 
+### Redis Outages
+
+If Redis is unavailable, Recall reports the error once per worker, stops caching locally and tries to reconnect at the
+start of each request, task or job. Local caching resumes when the connection is restored.
+
+During an outage, requests that do not use the cache continue to work. Cache reads and writes fail with the same
+exception as Laravel's Redis store. To keep them working, use Laravel's `failover` driver with Recall as the first store:
+
+```php
+'stores' => [
+    'recall' => [
+        'driver' => 'recall',
+    ],
+
+    'failover' => [
+        'driver' => 'failover',
+        'stores' => ['recall', 'database'],
+    ],
+],
+```
+
+Then set `CACHE_STORE=failover` in your `.env` file.
+
+If Redis accepts connections but does not respond, a worker that needs to reconnect waits for the connection to time out.
+Set `timeout` and `read_timeout` on the Redis connection used by your cache store to limit this delay.
+
 By default, Redis sends a message for every change to a key in your cache store. If your application writes to the cache
 often, use [`cache_prefixes`](#selective-caching-with-prefixes) to reduce the number of messages.
 

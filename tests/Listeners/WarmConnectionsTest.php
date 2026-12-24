@@ -23,11 +23,10 @@ class WarmConnectionsTest extends TestCase
         $this->requireOctane();
     }
 
-    public function testHandleCallsEnableTracking(): void
+    public function testItWarmsTheManager(): void
     {
         $manager = Mockery::mock(RecallManager::class);
-        $manager->shouldReceive('activate')->once();
-        $manager->shouldReceive('enableTracking')->once();
+        $manager->shouldReceive('warm')->once();
 
         $listener = new WarmConnections($manager);
 

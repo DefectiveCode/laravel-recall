@@ -28,7 +28,7 @@ class ProcessInvalidationsTest extends TestCase
     public function testHandleCallsProcessInvalidationsOnRequestReceived(): void
     {
         $manager = Mockery::mock(RecallManager::class);
-        $manager->shouldReceive('processInvalidations')->once();
+        $manager->shouldReceive('tryProcessInvalidations')->once();
 
         $listener = new ProcessInvalidations($manager);
 
@@ -40,7 +40,7 @@ class ProcessInvalidationsTest extends TestCase
     public function testHandleCallsProcessInvalidationsOnTickReceived(): void
     {
         $manager = Mockery::mock(RecallManager::class);
-        $manager->shouldReceive('processInvalidations')->once();
+        $manager->shouldReceive('tryProcessInvalidations')->once();
 
         $listener = new ProcessInvalidations($manager);
 
@@ -52,7 +52,7 @@ class ProcessInvalidationsTest extends TestCase
     public function testItHandleCallsProcessInvalidationsOnTaskReceived(): void
     {
         $manager = Mockery::mock(RecallManager::class);
-        $manager->shouldReceive('processInvalidations')->once();
+        $manager->shouldReceive('tryProcessInvalidations')->once();
 
         (new ProcessInvalidations($manager))->handle(Mockery::mock(TaskReceived::class));
     }
