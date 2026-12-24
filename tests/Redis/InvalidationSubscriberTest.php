@@ -29,6 +29,7 @@ class InvalidationSubscriberTest extends TestCase
         $this->subscriber = new InvalidationSubscriber([
             'host' => '127.0.0.1',
             'port' => 6379,
+            'tracking_prefixes' => [],
         ]);
     }
 
@@ -151,6 +152,7 @@ class InvalidationSubscriberTest extends TestCase
             'host' => '127.0.0.1',
             'port' => 6379,
             'scheme' => 'tls',
+            'tracking_prefixes' => [],
         ]);
 
         $this->assertFalse($subscriber->isConnected());
@@ -169,7 +171,7 @@ class InvalidationSubscriberTest extends TestCase
 
     public function testItSendsTrackingBeforeSubscribeWithAllPrefixes(): void
     {
-        $peer = $this->attachSocket(['tracking_prefixes' => ['app:users:', 'app:settings:']]);
+        $peer = $this->attachSocket(['app:users:', 'app:settings:']);
         fwrite($peer, "+OK\r\n*3\r\n\$9\r\nsubscribe\r\n\$20\r\n__redis__:invalidate\r\n:1\r\n");
 
         $this->subscriber->subscribe();
@@ -182,67 +184,74 @@ class InvalidationSubscriberTest extends TestCase
         $this->assertGreaterThan($tracking, strpos($sent, 'SUBSCRIBE'));
     }
 
-    public function testItSkipsTrackingWithoutPrefixes(): void
+    public function testItFailsWhenTrackingIsRejected(): void
     {
-        $peer = $this->attachSocket([]);
-        fwrite($peer, "*3\r\n\$9\r\nsubscribe\r\n\$20\r\n__redis__:invalidate\r\n:1\r\n");
-
-        $this->subscriber->subscribe();
-
-        $this->assertStringNotContainsString('TRACKING', stream_get_contents($peer));
-    }
-
-    public function testItFailsTheConnectWhenTrackingIsRejected(): void
-    {
-        $peer = $this->attachSocket(['tracking_prefixes' => ['app:']]);
+        $peer = $this->attachSocket(['app:']);
         fwrite($peer, "-ERR Prefix 'app:' overlaps with an existing prefix\r\n");
 
-        try {
-            $this->subscriber->subscribe();
-            $this->fail('Expected a ConnectionException');
-        } catch (ConnectionException) {
-            $this->assertFalse($this->subscriber->isConnected());
-        }
-    }
-
-    public function testItFailsTheConnectWhenSubscribeIsRejected(): void
-    {
-        $peer = $this->attachSocket([]);
-        fwrite($peer, "-NOPERM this user has no permissions to access one of the channels\r\n");
-
-        try {
-            $this->subscriber->subscribe();
-            $this->fail('Expected a ConnectionException');
-        } catch (ConnectionException) {
-            $this->assertFalse($this->subscriber->isConnected());
-        }
-    }
-
-    public function testItFailsTheConnectWhenTheSubscribeReplyIsUnexpected(): void
-    {
-        $peer = $this->attachSocket([]);
-        fwrite($peer, "+OK\r\n");
-
         $this->expectException(ConnectionException::class);
+        $this->expectExceptionMessage('overlaps with an existing prefix');
 
         $this->subscriber->subscribe();
+    }
+
+    public function testItFailsWhenSubscribeIsRejected(): void
+    {
+        $peer = $this->attachSocket(['app:']);
+        fwrite($peer, "+OK\r\n-NOPERM this user has no permissions to access one of the channels\r\n");
+
+        $this->expectException(ConnectionException::class);
+        $this->expectExceptionMessage('NOPERM');
+
+        $this->subscriber->subscribe();
+    }
+
+    public function testItReadsInvalidatedKeys(): void
+    {
+        $peer = $this->subscribedPeer();
+        fwrite($peer, "*3\r\n\$7\r\nmessage\r\n\$20\r\n__redis__:invalidate\r\n*1\r\n\$3\r\nk:1\r\n");
+
+        $this->assertSame(['k:1'], $this->subscriber->readInvalidations());
+        $this->assertTrue($this->subscriber->isConnected());
+    }
+
+    public function testItFlushesAndDisconnectsWhenAMessageIsCutOff(): void
+    {
+        $peer = $this->subscribedPeer();
+        fwrite($peer, "*3\r\n\$7\r\nmessage\r\n\$20\r\n__redis__:inv");
+
+        $this->assertSame(['__flush_all__'], $this->subscriber->readInvalidations());
+        $this->assertFalse($this->subscriber->isConnected());
     }
 
     /**
-     * @param  array{tracking_prefixes?: array<string>}  $config
      * @return resource
      */
-    protected function attachSocket(array $config)
+    protected function subscribedPeer()
+    {
+        $peer = $this->attachSocket(['app:']);
+        fwrite($peer, "+OK\r\n*3\r\n\$9\r\nsubscribe\r\n\$20\r\n__redis__:invalidate\r\n:1\r\n");
+        $this->subscriber->subscribe();
+
+        return $peer;
+    }
+
+    /**
+     * @param  array<string>  $prefixes
+     * @return resource
+     */
+    protected function attachSocket(array $prefixes)
     {
         /** @var array{resource, resource} $pair */
         $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
         [$local, $peer] = $pair;
+        stream_set_timeout($local, 0, 50000);
 
         $socket = new StreamSocket('127.0.0.1', 6379);
         (new ReflectionProperty(StreamSocket::class, 'socket'))->setValue($socket, $local);
         (new ReflectionProperty(StreamSocket::class, 'connected'))->setValue($socket, true);
 
-        $subscriber = new InvalidationSubscriber(['host' => '127.0.0.1', 'port' => 6379] + $config);
+        $subscriber = new InvalidationSubscriber(['host' => '127.0.0.1', 'port' => 6379, 'tracking_prefixes' => $prefixes]);
         (new ReflectionProperty(InvalidationSubscriber::class, 'socket'))->setValue($subscriber, $socket);
         (new ReflectionProperty(InvalidationSubscriber::class, 'parser'))->setValue($subscriber, new RespParser($socket));
         (new ReflectionProperty(InvalidationSubscriber::class, 'connectionId'))->setValue($subscriber, 77);

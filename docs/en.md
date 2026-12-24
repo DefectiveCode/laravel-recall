@@ -108,7 +108,7 @@ local cache to build up and serve many requests from memory.
 Recall automatically integrates with Laravel Octane when available:
 
 - **Worker Starting**: Establishes Redis invalidation connection (warm start)
-- **Request Received**: Processes any pending invalidation messages
+- **Request and Task Received**: Processes any pending invalidation messages
 - **Worker Stopping**: Gracefully closes connections
 
 No additional configuration is required. The integration is automatic when Octane is installed.
@@ -117,12 +117,13 @@ No additional configuration is required. The integration is automatic when Octan
 
 Recall only caches locally in processes that also process invalidations:
 
-- **Octane workers**: activated on worker start and on every request.
+- **Octane workers**: activated on worker start and on every request or task.
 - **Queue daemon workers** (`queue:work`, Horizon workers): activated on the first queue loop, using a per-process
   in-memory cache.
 
 Everything else passes straight through to Redis with no local cache: artisan commands, `schedule:run`,
-Horizon's master and supervisor processes, and `queue:work --once`.
+Horizon's master and supervisor processes, and `queue:work --once`. A long-running process of your own can opt in; see
+[Manual Invalidation Processing](#manual-invalidation-processing).
 
 ## Queue Workers
 
@@ -132,21 +133,21 @@ objects. Invalidations are processed on every worker loop and before every job, 
 drains pending invalidations first, so a long job sees invalidations on a best-effort basis, bounded by invalidation
 delivery latency. A worker forked from an activated parent resets its local state and activates again on its next loop.
 
-If enabling tracking fails (for example during a Redis outage), the failure is reported and that loop passes through to
-Redis; Recall retries on a later loop. Queue activation runs in a `Looping` listener: a third-party `Looping` listener
-that returns a non-null value stops Laravel's `until()` dispatch before Recall runs, and Recall then stays pass-through.
+If Recall cannot receive invalidations, whether between jobs or in the middle of one, the worker reads and writes Redis
+directly and Recall retries on a later loop. Only the first failure of an outage is reported.
 
-## Lost Connections
+Queue activation runs in a `Looping` listener. A third-party `Looping` listener that returns a non-null value stops
+Laravel's `until()` dispatch before Recall runs, and that worker then reads and writes Redis directly.
 
-With `cache_prefixes` set, tracking is enabled on the invalidation connection itself (`CLIENT TRACKING ON REDIRECT <own id> BCAST PREFIX ...`
-before `SUBSCRIBE`), so it never depends on the data connection and every reconnect starts from a clean connection. Without
-`cache_prefixes`, tracking is enabled on the data connection, and a silent data-connection reconnect (for example Redis
-`timeout` closing an idle connection) drops tracking without Recall detecting it, because phpredis and Predis reconnect inside the same client object.
-Set `cache_prefixes` (BCAST), where the data connection carries no tracking, to avoid this.
+## Invalidation Connection
 
-If the invalidation connection drops, or Laravel replaces the Redis client that tracking was enabled on (for example
-after a "went away" error), Recall flushes the local cache, reconnects, and enables tracking again before serving more
-local hits, as the Redis client-side caching documentation recommends.
+Every process that caches locally opens its own Redis connection for invalidations, separate from Laravel's. Tracking is
+enabled on that connection, so Laravel reconnecting to Redis never affects it. If the invalidation connection drops,
+Recall reconnects and discards what it had cached locally before serving more local hits.
+
+Redis sends each of these connections a message for every change to a key under your cache store's prefix. If your
+application writes to the cache heavily, set `cache_prefixes` to limit both what is cached locally and how many messages
+Redis sends.
 
 # Configuration
 
@@ -212,15 +213,12 @@ This is useful when you have high-volume keys that change frequently and shouldn
 
     // Share one table across all Octane workers (swoole driver + Octane only)
     'shared' => env('RECALL_SHARED_TABLE', false),
-
-    // Epoch counters used to fence local fills against invalidations (only when shared)
-    'epoch_stripes' => (int) env('RECALL_EPOCH_STRIPES', 1024),
 ],
 ```
 
 ### APCu Driver (Default)
 
-The APCu driver works with all PHP environments and Octane servers (Swoole, RoadRunner, FrankenPHP). It stores cached
+The APCu driver works with every Octane server (Swoole, RoadRunner, FrankenPHP). It stores cached
 values in shared memory accessible to all PHP processes.
 
 **Requirements:**
@@ -244,17 +242,11 @@ By default each Octane worker builds its own Swoole Table, so every worker warms
 `RECALL_SHARED_TABLE=true` (swoole driver under Octane only) to use a single table shared by every worker on the server.
 Recall registers two Octane tables, `recall` and `recall_epochs`, in `octane.tables` for you; existing entries are kept.
 
-- Requires `cache_prefixes`: shared mode relies on `CLIENT TRACKING ... BCAST`, which Recall only enables when
-  `cache_prefixes` is non-empty. Without prefixes every worker falls back to its own per-worker table, because default
-  tracking only notifies the worker that filled a key.
 - Memory: one table per server instead of one per worker. `table_size` and `value_size` size that single table.
-- Correctness: every worker still receives every invalidation, and `epoch_stripes` counters stop a read that raced an
-  invalidation from refilling the table with a stale value. A full table skips the fill instead of failing the read.
-- Live tables win: Recall uses the shared tables only if both exist in the running server, and takes the value size and
-  stripe count from them. Changing `shared`, `table_size`, `value_size` or `epoch_stripes` needs a full `octane:stop`
-  and `octane:start`, not `octane:reload`.
-- With a single Octane worker there is a short window with no subscriber while that worker recycles, and the shared table
-  survives the recycle, so invalidations sent in that window are missed until `default_ttl`. Run at least two workers.
+- Correctness: a value that changed while it was being read from Redis is never served from the table, and a worker ignores
+  entries read before it started listening for invalidations. A new worker therefore re-reads each key once.
+- A full table skips the fill instead of failing the read.
+- Changing `shared`, `table_size` or `value_size` needs a full `octane:stop` and `octane:start`, not `octane:reload`.
 - Outside Octane, local caching only happens in queue daemon workers, which use their own in-memory cache.
 
 ## Octane Listeners
@@ -297,8 +289,12 @@ If you need to manually process invalidations (e.g., in a long-running process):
 use DefectiveCode\Recall\RecallManager;
 
 $manager = app(RecallManager::class);
+$manager->activate();
 $manager->processInvalidations();
 ```
+
+Call `processInvalidations()` regularly, such as once per loop. Until `activate()` is called, the process reads and writes
+Redis directly.
 
 ## Flushing Local Cache
 
@@ -310,6 +306,8 @@ use DefectiveCode\Recall\RecallManager;
 $manager = app(RecallManager::class);
 $manager->flushLocalCache();
 ```
+
+With a shared Swoole Table, this only affects the current worker.
 
 ## Connection Management
 
@@ -442,7 +440,7 @@ Cache::store('recall')->put("blog:comments:{$postId}", $comments, 3600);
 
 ## Redis Cluster Mode
 
-Recall does not support Redis Cluster mode. The `CLIENT TRACKING` command's `REDIRECT` option requires both the data connection and invalidation subscriber connection to be on the same Redis node. In a cluster, keys are distributed across multiple nodes based on hash slots, making it impossible to receive invalidations for keys stored on different nodes.
+Recall does not support Redis Cluster mode. The `CLIENT TRACKING` command's `REDIRECT` option requires the invalidation connection to be on the Redis node that holds the keys. In a cluster, keys are distributed across multiple nodes based on hash slots, making it impossible to receive invalidations for keys stored on different nodes.
 
 For clustered Redis deployments, consider:
 

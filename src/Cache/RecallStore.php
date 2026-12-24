@@ -55,13 +55,12 @@ class RecallStore implements LockProvider, Store
             return $this->redisStore->get($key);
         }
 
-        $redisKey = $this->getRedisKey($key);
-
-        $localCache = $this->local();
-        if ($this->manager->isQueueMode()) {
-            $this->manager->processInvalidations();
+        if ($this->manager->isQueueMode() && ! $this->manager->processQueueInvalidations()) {
+            return $this->redisStore->get($key);
         }
 
+        $redisKey = $this->getRedisKey($key);
+        $localCache = $this->local();
         $localValue = $localCache->get($redisKey);
 
         if ($localValue !== null) {
@@ -101,52 +100,30 @@ class RecallStore implements LockProvider, Store
 
     public function put($key, $value, $seconds): bool
     {
-        try {
-            return $this->redisStore->put($key, $value, $seconds);
-        } finally {
-            $this->forgetLocally($key);
-        }
+        return $this->thenForget(fn (): bool => $this->redisStore->put($key, $value, $seconds), [$key]);
     }
 
     /**
-     * @param  array<string, mixed>  $values
+     * @param  array<int|string, mixed>  $values
      */
     public function putMany(array $values, $seconds): bool
     {
-        try {
-            return $this->redisStore->putMany($values, $seconds);
-        } finally {
-            foreach (array_keys($values) as $key) {
-                $this->forgetLocally((string) $key);
-            }
-        }
+        return $this->thenForget(fn (): bool => $this->redisStore->putMany($values, $seconds), array_keys($values));
     }
 
     public function increment($key, $value = 1): int|bool
     {
-        try {
-            return $this->redisStore->increment($key, $value);
-        } finally {
-            $this->forgetLocally($key);
-        }
+        return $this->thenForget(fn () => $this->redisStore->increment($key, $value), [$key]);
     }
 
     public function decrement($key, $value = 1): int|bool
     {
-        try {
-            return $this->redisStore->decrement($key, $value);
-        } finally {
-            $this->forgetLocally($key);
-        }
+        return $this->thenForget(fn () => $this->redisStore->decrement($key, $value), [$key]);
     }
 
     public function forever($key, $value): bool
     {
-        try {
-            return $this->redisStore->forever($key, $value);
-        } finally {
-            $this->forgetLocally($key);
-        }
+        return $this->thenForget(fn (): bool => $this->redisStore->forever($key, $value), [$key]);
     }
 
     /**
@@ -155,21 +132,15 @@ class RecallStore implements LockProvider, Store
      */
     public function touch($key, $seconds): bool
     {
-        $this->forgetLocally($key);
-
-        return (bool) $this->redisStore->connection()->expire(
+        return $this->thenForget(fn (): bool => (bool) $this->redisStore->connection()->expire(
             $this->redisStore->getPrefix().$key,
             (int) max(1, $seconds),
-        );
+        ), [$key]);
     }
 
     public function forget($key): bool
     {
-        try {
-            return $this->redisStore->forget($key);
-        } finally {
-            $this->forgetLocally($key);
-        }
+        return $this->thenForget(fn (): bool => $this->redisStore->forget($key), [$key]);
     }
 
     public function flush(): bool
@@ -199,10 +170,21 @@ class RecallStore implements LockProvider, Store
         return $this->redisStore->restoreLock($name, $owner);
     }
 
-    protected function forgetLocally(string $key): void
+    /**
+     * @template TResult
+     *
+     * @param  Closure(): TResult  $write
+     * @param  array<int|string>  $keys
+     * @return TResult
+     */
+    protected function thenForget(Closure $write, array $keys): mixed
     {
-        if ($this->shouldCacheLocally($key)) {
-            $this->local()->forget($this->getRedisKey($key));
+        try {
+            return $write();
+        } finally {
+            foreach (array_filter(array_map(strval(...), $keys), $this->shouldCacheLocally(...)) as $key) {
+                $this->local()->forget($this->getRedisKey($key));
+            }
         }
     }
 

@@ -5,19 +5,28 @@ declare(strict_types=1);
 namespace DefectiveCode\Recall\Tests;
 
 use Mockery;
+use Swoole\Table;
 use ReflectionClass;
+use ReflectionMethod;
 use RuntimeException;
+use ReflectionProperty;
+use Swoole\Http\Server;
 use Illuminate\Redis\RedisManager;
 use Predis\Command\CommandInterface;
+use Laravel\Octane\Swoole\WorkerState;
 use DefectiveCode\Recall\RecallManager;
 use DefectiveCode\Recall\Cache\LocalCache;
+use Illuminate\Support\Facades\Exceptions;
 use DefectiveCode\Recall\Cache\RecallStore;
 use Illuminate\Redis\Connections\Connection;
+use DefectiveCode\Recall\Cache\ArrayLocalCache;
 use DefectiveCode\Recall\Cache\SwooleTableCache;
 use DefectiveCode\Recall\Tracking\ClientTracker;
 use Predis\Command\Processor\ProcessorInterface;
+use DefectiveCode\Recall\Cache\SharedSwooleTableCache;
 use DefectiveCode\Recall\Redis\InvalidationSubscriber;
 use Mockery\Adapter\Phpunit\MockeryPHPUnitIntegration;
+use DefectiveCode\Recall\Exceptions\ConnectionException;
 
 class RecallManagerTest extends TestCase
 {
@@ -86,7 +95,7 @@ class RecallManagerTest extends TestCase
         $this->assertSame($subscriber1, $subscriber2);
     }
 
-    public function testItGetLocalCacheReturnsApcuByDefault(): void
+    public function testGetLocalCacheReturnsApcuByDefault(): void
     {
         config()->set('recall.local_cache.driver', 'apcu');
 
@@ -108,7 +117,7 @@ class RecallManagerTest extends TestCase
         $this->assertInstanceOf(SwooleTableCache::class, $localCache);
     }
 
-    public function testItGetLocalCacheLazyInitialization(): void
+    public function testGetLocalCacheLazyInitialization(): void
     {
         $manager = app()->make(RecallManager::class);
 
@@ -187,18 +196,183 @@ class RecallManagerTest extends TestCase
         $this->assertFalse($manager->isConnected());
     }
 
-    public function testItBuildTrackingPrefixesAppendsTheFullKeyPrefix(): void
+    public function testItTracksTheWholeStorePrefixWithoutCachePrefixes(): void
     {
-        $this->configureRedis();
+        $this->assertSame(['laravel_cache_'], $this->trackingPrefixes([]));
+    }
+
+    public function testItTracksOnlyTheConfiguredCachePrefixes(): void
+    {
+        $this->assertSame(['laravel_cache_users:', 'laravel_cache_settings:'], $this->trackingPrefixes(['users:', 'settings:']));
+    }
+
+    /**
+     * @param  array<string>  $cachePrefixes
+     */
+    protected function trackingPrefixes(array $cachePrefixes): mixed
+    {
+        $this->configurePredis('');
         config()->set('cache.stores.redis.prefix', 'laravel_cache_');
+        config()->set('recall.cache_prefixes', $cachePrefixes);
 
-        $manager = app()->make(RecallManager::class);
+        return (new ReflectionMethod(RecallManager::class, 'trackingPrefixes'))->invoke(app()->make(RecallManager::class));
+    }
 
-        $method = (new ReflectionClass($manager))->getMethod('buildTrackingPrefixes');
+    public function testItUsesABoundedArrayCacheInQueueMode(): void
+    {
+        config()->set('recall.queue.max_entries', 1);
 
-        $prefixes = $method->invoke($manager, ['users:', 'settings:'], Mockery::mock(Connection::class));
+        $manager = $this->queueManager();
+        $cache = $manager->getLocalCache();
+        $cache->put('a', 1);
+        $cache->put('b', 2);
 
-        $this->assertSame(['laravel_cache_users:', 'laravel_cache_settings:'], $prefixes);
+        $this->assertTrue($manager->isQueueMode());
+        $this->assertInstanceOf(ArrayLocalCache::class, $cache);
+        $this->assertNull($cache->get('a'));
+        $this->assertSame(2, $cache->get('b'));
+    }
+
+    public function testItDoesNotEnterQueueModeWhenAlreadyActive(): void
+    {
+        $manager = new RecallManager(app());
+        $manager->activate();
+        $manager->activateForQueue();
+
+        $this->assertTrue($manager->isActive());
+        $this->assertFalse($manager->isQueueMode());
+    }
+
+    public function testItResetsQueueStateInAForkedProcess(): void
+    {
+        $manager = $this->queueManager();
+        (new ReflectionProperty(RecallManager::class, 'activePid'))->setValue($manager, getmypid() + 1);
+
+        $this->assertFalse($manager->isActive());
+
+        $manager->activateForQueue();
+
+        $this->assertTrue($manager->isQueueMode());
+    }
+
+    public function testItDiscardsLocalValuesAfterTheInvalidationConnectionDrops(): void
+    {
+        $subscriber = Mockery::mock(InvalidationSubscriber::class);
+        $subscriber->shouldReceive('isConnected')->andReturn(true, true, false, true);
+        $subscriber->shouldReceive('close')->twice();
+        $subscriber->shouldReceive('connect')->twice();
+        $subscriber->shouldReceive('subscribe')->twice();
+        $subscriber->shouldReceive('readInvalidations')->andReturn([]);
+
+        $manager = $this->queueManager($subscriber);
+        $manager->processInvalidations();
+        $manager->getLocalCache()->put('k', 'v');
+
+        $manager->processInvalidations();
+        $this->assertSame('v', $manager->getLocalCache()->get('k'));
+
+        $manager->processInvalidations();
+        $this->assertNull($manager->getLocalCache()->get('k'));
+    }
+
+    public function testItFallsBackToRedisAndReportsAnOutageOnce(): void
+    {
+        $exceptions = Exceptions::fake();
+        $subscriber = Mockery::mock(InvalidationSubscriber::class);
+        $subscriber->shouldReceive('close');
+        $subscriber->shouldReceive('connect')->andThrow(new ConnectionException('down'));
+
+        $manager = $this->queueManager($subscriber);
+
+        $this->assertFalse($manager->processQueueInvalidations());
+        $this->assertFalse($manager->isActive());
+
+        $manager->activateForQueue();
+        $this->useSubscriber($manager, $subscriber);
+
+        $this->assertFalse($manager->processQueueInvalidations());
+        $exceptions->assertReportedCount(1);
+    }
+
+    protected function queueManager(?InvalidationSubscriber $subscriber = null): RecallManager
+    {
+        $manager = new RecallManager(app());
+        $manager->activateForQueue();
+        $this->useSubscriber($manager, $subscriber);
+
+        return $manager;
+    }
+
+    protected function useSubscriber(RecallManager $manager, ?InvalidationSubscriber $subscriber): void
+    {
+        (new ReflectionProperty(RecallManager::class, 'subscriber'))->setValue($manager, $subscriber);
+    }
+
+    public function testItSharesTheOctaneTablesWithoutCachePrefixes(): void
+    {
+        $this->configureShared(['recall' => $this->table(), 'recall_epochs' => $this->table()]);
+
+        $this->assertInstanceOf(SharedSwooleTableCache::class, app()->make(RecallManager::class)->getLocalCache());
+    }
+
+    public function testItUsesAPerWorkerTableWhenTheOctaneTablesDoNotExist(): void
+    {
+        $this->configureShared([]);
+
+        $this->assertNotInstanceOf(SharedSwooleTableCache::class, app()->make(RecallManager::class)->getLocalCache());
+    }
+
+    public function testItUsesAPerWorkerTableOutsideOctane(): void
+    {
+        $this->configureShared(['recall' => $this->table(), 'recall_epochs' => $this->table()]);
+        app()->offsetUnset(Server::class);
+
+        $this->assertNotInstanceOf(SharedSwooleTableCache::class, app()->make(RecallManager::class)->getLocalCache());
+    }
+
+    public function testItIgnoresSharedRowsFromBeforeAWorkerSubscribed(): void
+    {
+        $this->configureShared(['recall' => $this->table(), 'recall_epochs' => $this->table()]);
+        $subscriber = Mockery::mock(InvalidationSubscriber::class, ['close' => null, 'connect' => null, 'subscribe' => null]);
+
+        $previous = new RecallManager(app());
+        $previous->getLocalCache()->put('k', 'v1');
+
+        $manager = new RecallManager(app());
+        $this->useSubscriber($manager, $subscriber);
+        $manager->enableTracking();
+
+        $this->assertSame('v1', $previous->getLocalCache()->get('k'));
+        $this->assertNull($manager->getLocalCache()->get('k'));
+    }
+
+    /**
+     * @param  array<string, Table>  $tables
+     */
+    protected function configureShared(array $tables): void
+    {
+        $this->requireSwoole();
+        require_once __DIR__.'/../vendor/laravel/octane/bin/WorkerState.php';
+
+        config()->set('recall.local_cache.driver', 'swoole');
+        config()->set('recall.local_cache.shared', true);
+        app()->bind(Server::class, fn () => null);
+
+        $state = new WorkerState;
+        $state->tables = $tables;
+        app()->instance(WorkerState::class, $state);
+    }
+
+    protected function table(): Table
+    {
+        $table = new Table(64, 1);
+        $table->column('value', Table::TYPE_STRING, 1024);
+        $table->column('expires_at', Table::TYPE_INT);
+        $table->column('epoch', Table::TYPE_INT);
+        $table->column('read_at', Table::TYPE_INT);
+        $table->create();
+
+        return $table;
     }
 
     public function testGetFullPrefixWithStorePrefix(): void

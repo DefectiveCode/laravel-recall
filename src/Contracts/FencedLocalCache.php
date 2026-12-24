@@ -6,7 +6,13 @@ namespace DefectiveCode\Recall\Contracts;
 
 interface FencedLocalCache extends LocalCacheInterface
 {
-    public function fence(string $key): int;
+    /**
+     * @return array{epoch: int, read_at: int}
+     */
+    public function fence(string $key): array;
 
-    public function putFenced(string $key, mixed $value, int $fence, int $ttl = 0): bool;
+    /**
+     * @param  array{epoch: int, read_at: int}  $fence
+     */
+    public function putFenced(string $key, mixed $value, array $fence, int $ttl = 0): bool;
 }

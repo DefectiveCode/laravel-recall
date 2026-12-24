@@ -4,15 +4,12 @@ declare(strict_types=1);
 
 namespace DefectiveCode\Recall\Listeners;
 
-use Throwable;
 use Illuminate\Queue\Events\Looping;
 use DefectiveCode\Recall\RecallManager;
 use Illuminate\Queue\Events\JobProcessing;
 
 class ProcessQueueInvalidations
 {
-    protected bool $reported = false;
-
     public function __construct(
         protected RecallManager $manager,
     ) {}
@@ -23,21 +20,8 @@ class ProcessQueueInvalidations
             $this->manager->activateForQueue();
         }
 
-        if (! $this->manager->isQueueMode()) {
-            return;
-        }
-
-        try {
-            $this->manager->processInvalidations();
-            $this->reported = false;
-        } catch (Throwable $e) {
-            if (! $this->reported) {
-                report($e);
-            }
-
-            $this->reported = true;
-
-            $this->manager->deactivate();
+        if ($this->manager->isQueueMode()) {
+            $this->manager->processQueueInvalidations();
         }
     }
 }

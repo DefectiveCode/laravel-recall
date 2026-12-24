@@ -54,13 +54,6 @@ class StreamSocket
         $this->connected = true;
     }
 
-    public function setNonBlocking(): void
-    {
-        if ($this->socket !== null) {
-            stream_set_blocking($this->socket, false);
-        }
-    }
-
     public function write(string $data): int
     {
         $this->ensureConnected();

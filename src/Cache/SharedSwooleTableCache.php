@@ -6,20 +6,13 @@ namespace DefectiveCode\Recall\Cache;
 
 use Swoole\Table;
 use DefectiveCode\Recall\Contracts\FencedLocalCache;
-use DefectiveCode\Recall\Exceptions\LocalCacheException;
 
-class SharedSwooleTableCache implements FencedLocalCache
+class SharedSwooleTableCache extends SwooleTableCache implements FencedLocalCache
 {
-    protected string $keyPrefix;
-
-    protected int $defaultTtl;
-
-    protected int $valueSize;
-
-    protected int $stripes;
+    protected int $trustedFrom = 0;
 
     /**
-     * @param  array{key_prefix?: string, default_ttl?: int, value_size?: int, epoch_stripes?: int}  $config
+     * @param  array{key_prefix?: string, default_ttl?: int, value_size?: int}  $config
      */
     public function __construct(
         protected Table $table,
@@ -29,125 +22,68 @@ class SharedSwooleTableCache implements FencedLocalCache
         $this->keyPrefix = $config['key_prefix'] ?? 'recall:';
         $this->defaultTtl = $config['default_ttl'] ?? 3600;
         $this->valueSize = $config['value_size'] ?? 8192;
-        $this->stripes = max(1, $config['epoch_stripes'] ?? 1024);
-
-        for ($stripe = 0; $stripe < $this->stripes; $stripe++) {
-            /** @var int|false $epoch */
-            $epoch = @$this->epochs->incr((string) $stripe, 'epoch', 0);
-
-            if ($epoch === false) {
-                throw new LocalCacheException('The recall_epochs table is too small for the configured epoch_stripes.');
-            }
-        }
-    }
-
-    public function get(string $key): mixed
-    {
-        $hashedKey = $this->hashKey($key);
-        /** @var array{value: string, expires_at: int}|false $row */
-        $row = $this->table->get($hashedKey);
-
-        if ($row === false) {
-            return null;
-        }
-
-        if ($row['expires_at'] > 0 && $row['expires_at'] < time()) {
-            $this->table->del($hashedKey);
-
-            return null;
-        }
-
-        return unserialize($row['value']);
     }
 
     public function put(string $key, mixed $value, int $ttl = 0): bool
     {
-        $hashedKey = $this->hashKey($key);
-        $serialized = serialize($value);
-
-        if (strlen($serialized) > $this->valueSize) {
-            $this->table->del($hashedKey);
-
-            return false;
-        }
-
-        return @$this->table->set($hashedKey, [
-            'value' => $serialized,
-            'expires_at' => $this->expiresAt($ttl),
-        ]);
+        return $this->putFenced($key, $value, $this->fence($key), $ttl);
     }
 
-    public function fence(string $key): int
+    /**
+     * @return array{epoch: int, read_at: int}
+     */
+    public function fence(string $key): array
     {
-        return $this->epoch($this->stripe($this->hashKey($key)));
+        return [
+            'epoch' => $this->epoch($this->hashKey($key)),
+            'read_at' => hrtime(true),
+        ];
     }
 
-    public function putFenced(string $key, mixed $value, int $fence, int $ttl = 0): bool
+    /**
+     * @param  array{epoch: int, read_at: int}  $fence
+     */
+    public function putFenced(string $key, mixed $value, array $fence, int $ttl = 0): bool
     {
-        if (! $this->put($key, $value, $ttl)) {
-            return false;
-        }
-
-        if ($this->fence($key) === $fence) {
-            return true;
-        }
-
-        $this->table->del($this->hashKey($key));
-
-        return false;
+        return $this->epoch($this->hashKey($key)) === $fence['epoch']
+            && $this->store($key, $value, $ttl, $fence);
     }
 
     public function forget(string $key): bool
     {
-        $hashedKey = $this->hashKey($key);
+        $this->epochs->incr($this->stripe($this->hashKey($key)), 'epoch');
 
-        $this->epochs->incr($this->stripe($hashedKey), 'epoch');
-
-        return $this->table->del($hashedKey);
+        return parent::forget($key);
     }
 
     public function flush(): bool
     {
-        for ($stripe = 0; $stripe < $this->stripes; $stripe++) {
-            $this->epochs->incr((string) $stripe, 'epoch');
-        }
-
-        $keysToDelete = [];
-
-        foreach ($this->table as $key => $row) {
-            /** @var string $key */
-            $keysToDelete[] = $key;
-        }
-
-        foreach ($keysToDelete as $key) {
-            $this->table->del($key);
-        }
+        $this->trustedFrom = hrtime(true);
 
         return true;
     }
 
-    protected function epoch(string $stripe): int
+    /**
+     * @param  array{value: string, expires_at: int}  $row
+     */
+    protected function isFresh(string $hashedKey, array $row): bool
+    {
+        /** @var array{value: string, expires_at: int, epoch: int, read_at: int} $row */
+        return parent::isFresh($hashedKey, $row)
+            && $row['read_at'] > $this->trustedFrom
+            && $row['epoch'] === $this->epoch($hashedKey);
+    }
+
+    protected function epoch(string $hashedKey): int
     {
         /** @var int|false $epoch */
-        $epoch = $this->epochs->get($stripe, 'epoch');
+        $epoch = $this->epochs->get($this->stripe($hashedKey), 'epoch');
 
-        return $epoch === false ? 0 : $epoch;
+        return (int) $epoch;
     }
 
     protected function stripe(string $hashedKey): string
     {
-        return (string) (crc32($hashedKey) % $this->stripes);
-    }
-
-    protected function expiresAt(int $ttl): int
-    {
-        $effectiveTtl = $ttl > 0 ? $ttl : $this->defaultTtl;
-
-        return $effectiveTtl > 0 ? time() + $effectiveTtl : 0;
-    }
-
-    protected function hashKey(string $key): string
-    {
-        return md5($this->keyPrefix.$key);
+        return (string) (crc32($hashedKey) % $this->table->getSize());
     }
 }

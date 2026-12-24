@@ -49,14 +49,10 @@ class RespWriter
      */
     public function trackingBroadcast(int $redirectId, array $prefixes): string
     {
-        $args = ['TRACKING', 'ON', 'REDIRECT', $redirectId, 'BCAST'];
-
-        foreach ($prefixes as $prefix) {
-            $args[] = 'PREFIX';
-            $args[] = $prefix;
-        }
-
-        return $this->command('CLIENT', $args);
+        return $this->command('CLIENT', [
+            'TRACKING', 'ON', 'REDIRECT', $redirectId, 'BCAST',
+            ...array_merge(...array_map(fn (string $prefix): array => ['PREFIX', $prefix], $prefixes)),
+        ]);
     }
 
     public function subscribe(string ...$channels): string

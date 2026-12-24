@@ -33,8 +33,6 @@ class RecallServiceProvider extends ServiceProvider
     {
         $this->mergeConfigFrom(__DIR__.'/../config/recall.php', 'recall');
 
-        $this->app->singleton(ProcessQueueInvalidations::class);
-
         $this->app->singleton(RecallManager::class, function (Application $app) {
             return new RecallManager($app);
         });
@@ -60,8 +58,8 @@ class RecallServiceProvider extends ServiceProvider
         $config = $this->app->make(ConfigRepository::class);
 
         if (
-            ! $config->get('recall.local_cache.shared', false)
-            || empty($config->get('recall.cache_prefixes'))
+            ! ($config->get('recall.enabled') ?? true)
+            || ! $config->get('recall.local_cache.shared', false)
             || $config->get('recall.local_cache.driver') !== 'swoole'
         ) {
             return;
@@ -69,30 +67,22 @@ class RecallServiceProvider extends ServiceProvider
 
         /** @var int|string $tableSize */
         $tableSize = $config->get('recall.local_cache.table_size', 65536);
-        /** @var int|string $epochStripes */
-        $epochStripes = $config->get('recall.local_cache.epoch_stripes', 1024);
         /** @var int|string $valueSize */
         $valueSize = $config->get('recall.local_cache.value_size', 8192);
-
-        $dataName = self::DATA_TABLE.':'.$tableSize;
-        $epochName = self::EPOCH_TABLE.':'.((int) $epochStripes * 2);
 
         /** @var array<string, array<string, string>> $tables */
         $tables = $config->get('octane.tables', []);
 
-        foreach ($tables as $name => $columns) {
-            if (str_starts_with((string) $name, self::DATA_TABLE.':') || str_starts_with((string) $name, self::EPOCH_TABLE.':')) {
-                unset($tables[$name]);
-            }
-        }
-
-        $tables[$dataName] = [
-            'value' => 'string:'.$valueSize,
-            'expires_at' => 'int',
-        ];
-        $tables[$epochName] = ['epoch' => 'int'];
-
-        $config->set('octane.tables', $tables);
+        $config->set('octane.tables', [
+            ...$tables,
+            self::DATA_TABLE.':'.$tableSize => [
+                'value' => 'string:'.$valueSize,
+                'expires_at' => 'int',
+                'epoch' => 'int',
+                'read_at' => 'int',
+            ],
+            self::EPOCH_TABLE.':'.((int) $tableSize * 2) => ['epoch' => 'int'],
+        ]);
     }
 
     protected function registerCacheDriver(): void

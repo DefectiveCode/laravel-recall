@@ -6,6 +6,7 @@ namespace DefectiveCode\Recall\Tests\Cache;
 
 use Redis;
 use Mockery;
+use ReflectionMethod;
 use RuntimeException;
 use Mockery\MockInterface;
 use PHPUnit\Framework\TestCase;
@@ -15,10 +16,12 @@ use Illuminate\Contracts\Cache\Store;
 use DefectiveCode\Recall\RecallManager;
 use DefectiveCode\Recall\Cache\RecallStore;
 use Illuminate\Contracts\Cache\LockProvider;
+use DefectiveCode\Recall\Cache\ArrayLocalCache;
 use DefectiveCode\Recall\Tracking\ClientTracker;
 use DefectiveCode\Recall\Tracking\PendingRequest;
 use DefectiveCode\Recall\Contracts\FencedLocalCache;
 use Illuminate\Redis\Connections\PhpRedisConnection;
+use DefectiveCode\Recall\Redis\InvalidationSubscriber;
 use Mockery\Adapter\Phpunit\MockeryPHPUnitIntegration;
 use DefectiveCode\Recall\Contracts\LocalCacheInterface;
 
@@ -415,7 +418,7 @@ class RecallStoreTest extends TestCase
         $this->assertSame($lock, $store->restoreLock('my-lock', 'owner-token'));
     }
 
-    public function testItWritePathsForgetTheLocalCopy(): void
+    public function testItForgetsTheLocalCopyOnEveryWrite(): void
     {
         $redisStore = $this->redisStoreWithPrefix();
         $redisStore->shouldReceive('put')->once()->andReturn(true);
@@ -439,7 +442,7 @@ class RecallStoreTest extends TestCase
         $store->forget('b');
     }
 
-    public function testItWriteForgetsTheLocalCopyWhenRedisThrows(): void
+    public function testItForgetsTheLocalCopyWhenRedisThrows(): void
     {
         $redisStore = $this->redisStoreWithPrefix();
         $redisStore->shouldReceive('put')->once()->andThrow(new RuntimeException('down'));
@@ -454,7 +457,7 @@ class RecallStoreTest extends TestCase
         $store->put('a', 1, 60);
     }
 
-    public function testItWriteDoesNotForgetKeysOutsideCachePrefixes(): void
+    public function testItDoesNotForgetKeysOutsideCachePrefixes(): void
     {
         $redisStore = Mockery::mock(RedisStore::class);
         $redisStore->shouldReceive('put')->once()->andReturn(true);
@@ -469,16 +472,20 @@ class RecallStoreTest extends TestCase
         $store->put('other:1', 1, 60);
     }
 
-    public function testItGetFillsAFencedLocalCacheWithTheFenceTakenBeforeRedis(): void
+    public function testItTakesTheFenceBeforeReadingRedis(): void
     {
         $redisStore = $this->redisStoreWithPrefix();
-        $redisStore->shouldReceive('get')->with('a')->once()->andReturn('v');
 
         $localCache = Mockery::mock(FencedLocalCache::class);
         $localCache->shouldReceive('get')->with('p:a')->once()->andReturn(null);
-        $localCache->shouldReceive('fence')->with('p:a')->once()->andReturn(7);
-        $localCache->shouldReceive('putFenced')->with('p:a', 'v', 7)->once()->andReturn(true);
+        $localCache->shouldReceive('fence')->with('p:a')->once()->andReturn(['epoch' => 7, 'read_at' => 1]);
+        $localCache->shouldReceive('putFenced')->with('p:a', 'v', ['epoch' => 7, 'read_at' => 1])->once()->andReturn(true);
         $localCache->shouldNotReceive('put');
+        $redisStore->shouldReceive('get')->with('a')->once()->andReturnUsing(function () use ($localCache): string {
+            $localCache->shouldHaveReceived('fence');
+
+            return 'v';
+        });
 
         $pendingRequest = new PendingRequest('p:a');
         $tracker = Mockery::mock(ClientTracker::class);
@@ -491,6 +498,67 @@ class RecallStoreTest extends TestCase
         $store = new RecallStore($redisStore, $localCache, $manager);
 
         $this->assertSame('v', $store->get('a'));
+    }
+
+    public function testItPassesThroughWhenTheManagerIsInactive(): void
+    {
+        $redisStore = Mockery::mock(RedisStore::class);
+        $redisStore->shouldReceive('get')->with('key')->once()->andReturn('value');
+        $redisStore->shouldReceive('put')->with('key', 'new', 10)->once()->andReturn(true);
+
+        $store = new RecallStore($redisStore, $this->unusedLocalCache(), Mockery::mock(RecallManager::class, ['isActive' => false]));
+
+        $this->assertSame('value', $store->get('key'));
+        $this->assertTrue($store->put('key', 'new', 10));
+    }
+
+    public function testItReadsRedisWhenInvalidationsCannotBeProcessedInAJob(): void
+    {
+        $redisStore = Mockery::mock(RedisStore::class);
+        $redisStore->shouldReceive('get')->with('key')->once()->andReturn('value');
+
+        $manager = Mockery::mock(RecallManager::class, ['isActive' => true, 'isQueueMode' => true]);
+        $manager->shouldReceive('processQueueInvalidations')->once()->andReturn(false);
+
+        $this->assertSame('value', (new RecallStore($redisStore, $this->unusedLocalCache(), $manager))->get('key'));
+    }
+
+    public function testItDrainsInvalidationsBeforeServingALocalHitInAJob(): void
+    {
+        $redisStore = $this->redisStoreWithPrefix();
+        $redisStore->shouldReceive('get')->with('key')->once()->andReturn('fresh');
+
+        $cache = new ArrayLocalCache;
+        $cache->put('p:key', 'stale');
+
+        $manager = Mockery::mock(RecallManager::class, ['isActive' => true, 'isQueueMode' => true]);
+        $manager->shouldReceive('processQueueInvalidations')->once()->andReturnUsing(fn (): bool => $cache->forget('p:key'));
+        $manager->shouldReceive('getTracker')->andReturn(new ClientTracker(Mockery::mock(InvalidationSubscriber::class), $cache));
+
+        $this->assertSame('fresh', (new RecallStore($redisStore, $cache, $manager))->get('key'));
+    }
+
+    public function testItAcceptsIntegerKeysOnWrite(): void
+    {
+        $redisStore = $this->redisStoreWithPrefix();
+        $redisStore->shouldReceive('putMany')->with([5 => 'v'], 60)->once()->andReturn(true);
+        $redisStore->shouldReceive('put')->with(5, 'v', 60)->once()->andReturn(true);
+
+        $localCache = Mockery::mock(LocalCacheInterface::class);
+        $localCache->shouldReceive('forget')->with('p:5')->twice();
+
+        $store = new RecallStore($redisStore, $localCache, $this->activeManager());
+
+        $this->assertTrue((new ReflectionMethod($store, 'put'))->invoke($store, 5, 'v', 60));
+        $this->assertTrue($store->putMany([5 => 'v'], 60));
+    }
+
+    protected function unusedLocalCache(): LocalCacheInterface&MockInterface
+    {
+        $localCache = Mockery::mock(LocalCacheInterface::class);
+        $localCache->shouldNotReceive('get', 'put', 'forget');
+
+        return $localCache;
     }
 
     protected function redisStoreWithPrefix(): RedisStore&MockInterface

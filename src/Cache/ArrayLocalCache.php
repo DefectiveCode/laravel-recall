@@ -23,7 +23,7 @@ class ArrayLocalCache implements LocalCacheInterface
     public function __construct(array $config = [])
     {
         $this->defaultTtl = $config['default_ttl'] ?? 3600;
-        $this->maxEntries = max(1, $config['max_entries'] ?? 1000);
+        $this->maxEntries = $config['max_entries'] ?? 1000;
         $this->valueSize = $config['value_size'] ?? 8192;
     }
 
@@ -36,7 +36,7 @@ class ArrayLocalCache implements LocalCacheInterface
         $entry = $this->entries[$key];
         unset($this->entries[$key]);
 
-        if ($entry[1] <= time()) {
+        if ($entry[1] > 0 && $entry[1] <= time()) {
             return null;
         }
 
@@ -55,11 +55,13 @@ class ArrayLocalCache implements LocalCacheInterface
             return false;
         }
 
-        while (count($this->entries) >= $this->maxEntries) {
+        if (count($this->entries) >= $this->maxEntries) {
             unset($this->entries[(string) array_key_first($this->entries)]);
         }
 
-        $this->entries[$key] = [$serialized, time() + ($ttl > 0 ? $ttl : $this->defaultTtl)];
+        $effectiveTtl = $ttl > 0 ? $ttl : $this->defaultTtl;
+
+        $this->entries[$key] = [$serialized, $effectiveTtl > 0 ? time() + $effectiveTtl : 0];
 
         return true;
     }

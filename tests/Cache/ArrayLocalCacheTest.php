@@ -32,6 +32,15 @@ class ArrayLocalCacheTest extends TestCase
         $this->assertSame('value', $cache->get('other'));
     }
 
+    public function testItKeepsEntriesWithoutATtl(): void
+    {
+        $cache = new ArrayLocalCache(['default_ttl' => 0]);
+
+        $cache->put('key', 'value');
+
+        $this->assertSame('value', $cache->get('key'));
+    }
+
     public function testItForgetsEntries(): void
     {
         $cache = new ArrayLocalCache;

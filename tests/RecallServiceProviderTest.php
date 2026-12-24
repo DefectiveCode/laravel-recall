@@ -7,10 +7,14 @@ namespace DefectiveCode\Recall\Tests;
 use Illuminate\Cache\Repository;
 use Illuminate\Events\Dispatcher;
 use Illuminate\Cache\CacheManager;
+use Illuminate\Queue\Events\Looping;
 use Illuminate\Support\Facades\Event;
 use DefectiveCode\Recall\RecallManager;
+use Laravel\Octane\Events\TaskReceived;
 use Laravel\Octane\Events\WorkerStarting;
+use Illuminate\Queue\Events\JobProcessing;
 use Laravel\Octane\Events\RequestReceived;
+use Illuminate\Queue\Events\WorkerStopping;
 use DefectiveCode\Recall\RecallServiceProvider;
 
 class RecallServiceProviderTest extends TestCase
@@ -100,6 +104,9 @@ class RecallServiceProviderTest extends TestCase
         $this->assertEquals(3600, config('recall.local_cache.default_ttl'));
         $this->assertTrue(config('recall.listeners.warm'));
         $this->assertFalse(config('recall.listeners.tick'));
+        $this->assertTrue(config('recall.listeners.queue'));
+        $this->assertFalse(config('recall.local_cache.shared'));
+        $this->assertSame(1000, config('recall.queue.max_entries'));
     }
 
     public function testItRegistersOctaneTablesOnlyWhenSharedWithSwoole(): void
@@ -110,18 +117,50 @@ class RecallServiceProviderTest extends TestCase
         $this->registerWith(['driver' => 'apcu', 'shared' => true]);
         $this->assertNull(config()->get('octane.tables'));
 
-        $this->registerWith(['driver' => 'swoole', 'shared' => true, 'table_size' => 128, 'epoch_stripes' => 16]);
+        $this->registerWith(['driver' => 'swoole', 'shared' => true, 'table_size' => 128]);
 
         $tables = config()->array('octane.tables');
-        $this->assertSame(['value' => 'string:8192', 'expires_at' => 'int'], $tables['recall:128']);
-        $this->assertSame(['epoch' => 'int'], $tables['recall_epochs:32']);
+        $this->assertSame(['value' => 'string:8192', 'expires_at' => 'int', 'epoch' => 'int', 'read_at' => 'int'], $tables['recall:128']);
+        $this->assertSame(['epoch' => 'int'], $tables['recall_epochs:256']);
     }
 
-    public function testItDoesNotRegisterOctaneTablesWithoutCachePrefixes(): void
+    public function testItDoesNotRegisterOctaneTablesWhenDisabled(): void
     {
-        $this->registerWith(['driver' => 'swoole', 'shared' => true, 'cache_prefixes' => []]);
+        config()->set('recall.enabled', false);
+
+        $this->registerWith(['driver' => 'swoole', 'shared' => true]);
 
         $this->assertNull(config()->get('octane.tables'));
+    }
+
+    public function testItRegistersQueueAndTaskListeners(): void
+    {
+        $events = $this->bootWith(['recall.listeners.queue' => true]);
+
+        $this->assertTrue($events->hasListeners(TaskReceived::class));
+        $this->assertTrue($events->hasListeners(Looping::class));
+        $this->assertTrue($events->hasListeners(JobProcessing::class));
+        $this->assertTrue($events->hasListeners(WorkerStopping::class));
+    }
+
+    public function testItDoesNotRegisterQueueListenersWhenTurnedOff(): void
+    {
+        $this->assertFalse($this->bootWith(['recall.listeners.queue' => false])->hasListeners(Looping::class));
+        $this->assertFalse($this->bootWith(['recall.listeners.queue' => true, 'recall.enabled' => false])->hasListeners(Looping::class));
+    }
+
+    /**
+     * @param  array<string, bool>  $config
+     */
+    protected function bootWith(array $config): Dispatcher
+    {
+        config()->set($config);
+        $events = new Dispatcher(app());
+        app()->instance('events', $events);
+
+        (new RecallServiceProvider(app()))->boot();
+
+        return $events;
     }
 
     public function testItKeepsExistingOctaneTablesWhenRegisteringSharedTables(): void
@@ -143,7 +182,6 @@ class RecallServiceProviderTest extends TestCase
     protected function registerWith(array $localCache): void
     {
         config()->set('recall.local_cache', $localCache + (array) config('recall.local_cache'));
-        config()->set('recall.cache_prefixes', $localCache['cache_prefixes'] ?? ['users:']);
 
         (new RecallServiceProvider(app()))->register();
     }

@@ -9,7 +9,6 @@ use ErrorException;
 use PHPUnit\Framework\TestCase;
 use DefectiveCode\Recall\Tests\RequiresExtensions;
 use DefectiveCode\Recall\Cache\SharedSwooleTableCache;
-use DefectiveCode\Recall\Exceptions\LocalCacheException;
 
 class SharedSwooleTableCacheTest extends TestCase
 {
@@ -27,24 +26,26 @@ class SharedSwooleTableCacheTest extends TestCase
         $this->data = new Table(256, 1);
         $this->data->column('value', Table::TYPE_STRING, 1024);
         $this->data->column('expires_at', Table::TYPE_INT);
+        $this->data->column('epoch', Table::TYPE_INT);
+        $this->data->column('read_at', Table::TYPE_INT);
         $this->data->create();
 
-        $this->epochs = new Table(64, 1);
+        $this->epochs = new Table(512, 1);
         $this->epochs->column('epoch', Table::TYPE_INT);
         $this->epochs->create();
     }
 
-    public function testItPutsGetsAndForgets(): void
+    public function testItSharesValuesAndInvalidationsBetweenWorkers(): void
     {
-        $cache = $this->cache();
+        $workerA = $this->cache();
+        $workerB = $this->cache();
 
-        $this->assertNull($cache->get('k'));
+        $this->assertTrue($workerA->put('k', ['a' => 1]));
+        $this->assertSame(['a' => 1], $workerB->get('k'));
 
-        $cache->put('k', ['a' => 1]);
-        $this->assertSame(['a' => 1], $cache->get('k'));
+        $workerB->forget('k');
 
-        $cache->forget('k');
-        $this->assertNull($cache->get('k'));
+        $this->assertNull($workerA->get('k'));
     }
 
     public function testItExpiresValues(): void
@@ -69,87 +70,63 @@ class SharedSwooleTableCacheTest extends TestCase
         $this->assertNull($cache->get('k'));
     }
 
-    public function testItFlushesValues(): void
+    public function testItStoresAFencedValue(): void
     {
         $cache = $this->cache();
 
-        $cache->put('a', 1);
-        $cache->put('b', 2);
-        $cache->flush();
-
-        $this->assertNull($cache->get('a'));
-        $this->assertNull($cache->get('b'));
-    }
-
-    public function testItPutFencedStoresWhenTheEpochIsUnchanged(): void
-    {
-        $cache = $this->cache();
-
-        $fence = $cache->fence('k');
-
-        $this->assertTrue($cache->putFenced('k', 'v', $fence));
+        $this->assertTrue($cache->putFenced('k', 'v', $cache->fence('k')));
         $this->assertSame('v', $cache->get('k'));
     }
 
-    public function testItPutFencedRefusesAfterAForgetInTheSameStripe(): void
-    {
-        $cache = $this->cache(['epoch_stripes' => 1]);
-
-        $fence = $cache->fence('k');
-        $cache->forget('other');
-
-        $this->assertFalse($cache->putFenced('k', 'v', $fence));
-        $this->assertNull($cache->get('k'));
-    }
-
-    public function testItPutFencedRefusesAfterAFlush(): void
-    {
-        $cache = $this->cache(['epoch_stripes' => 4]);
-
-        $fence = $cache->fence('k');
-        $cache->flush();
-
-        $this->assertFalse($cache->putFenced('k', 'v', $fence));
-        $this->assertNull($cache->get('k'));
-    }
-
-    public function testItInstancesOverTheSameTablesShareValuesAndEpochs(): void
+    public function testItRefusesAFillThatRacedAnInvalidation(): void
     {
         $workerA = $this->cache();
         $workerB = $this->cache();
 
-        $workerA->put('k', 'v');
-        $this->assertSame('v', $workerB->get('k'));
-
         $fence = $workerA->fence('k');
         $workerB->forget('k');
+        $workerB->put('k', 'fresh');
 
-        $this->assertNull($workerA->get('k'));
         $this->assertFalse($workerA->putFenced('k', 'stale', $fence));
+        $this->assertSame('fresh', $workerB->get('k'));
     }
 
-    public function testItPreCreatesEveryEpochStripe(): void
+    public function testItNeverServesARowWrittenWithAnOutdatedEpoch(): void
     {
-        $this->cache(['epoch_stripes' => 8]);
+        $cache = $this->cache();
 
-        $this->assertSame(8, $this->epochs->count());
+        $fence = $cache->fence('k');
+        $cache->put('k', 'stale');
+        $this->epochs->incr((string) (crc32(md5('recall:k')) % $this->data->getSize()), 'epoch');
+
+        $this->assertSame(1, $this->data->count());
+        $this->assertNull($cache->get('k'));
+        $this->assertFalse($cache->putFenced('k', 'stale', $fence));
     }
 
-    public function testItFailsAtBootWhenTheEpochTableIsTooSmall(): void
+    public function testItIgnoresRowsReadBeforeTheWorkerStartedListening(): void
     {
-        $this->expectException(LocalCacheException::class);
+        $oldWorker = $this->cache();
+        $fence = $oldWorker->fence('late');
+        $oldWorker->put('k', 'v1');
 
-        @$this->cache(['epoch_stripes' => 100000]);
+        $newWorker = $this->cache();
+        $newWorker->flush();
+        $oldWorker->putFenced('late', 'v1', $fence);
+
+        $this->assertNull($newWorker->get('k'));
+        $this->assertNull($newWorker->get('late'));
+        $this->assertSame('v1', $oldWorker->get('k'));
+
+        $newWorker->put('k', 'v2');
+
+        $this->assertSame('v2', $newWorker->get('k'));
+        $this->assertSame('v2', $oldWorker->get('k'));
     }
 
     public function testItSkipsTheFillWhenTheDataTableIsFull(): void
     {
-        $data = new Table(8, 1);
-        $data->column('value', Table::TYPE_STRING, 1024);
-        $data->column('expires_at', Table::TYPE_INT);
-        $data->create();
-
-        $cache = new SharedSwooleTableCache($data, $this->epochs, ['value_size' => 1024, 'epoch_stripes' => 8]);
+        $cache = $this->cache();
 
         set_error_handler(static function (int $severity, string $message): bool {
             if (! (error_reporting() & $severity)) {
@@ -160,11 +137,7 @@ class SharedSwooleTableCacheTest extends TestCase
         });
 
         try {
-            $results = [];
-
-            for ($i = 0; $i < 4096; $i++) {
-                $results[] = $cache->put("k{$i}", 'v');
-            }
+            $results = array_map(fn (int $i): bool => $cache->put("k{$i}", 'v'), range(1, 4096));
         } finally {
             restore_error_handler();
         }
@@ -173,11 +146,8 @@ class SharedSwooleTableCacheTest extends TestCase
         $this->assertContains(true, $results);
     }
 
-    /**
-     * @param  array{epoch_stripes?: int}  $config
-     */
-    protected function cache(array $config = []): SharedSwooleTableCache
+    protected function cache(): SharedSwooleTableCache
     {
-        return new SharedSwooleTableCache($this->data, $this->epochs, $config + ['value_size' => 1024, 'epoch_stripes' => 8]);
+        return new SharedSwooleTableCache($this->data, $this->epochs, ['value_size' => 1024]);
     }
 }

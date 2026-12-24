@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace DefectiveCode\Recall\Redis;
 
+use Throwable;
 use DefectiveCode\Recall\Protocol\RespParser;
 use DefectiveCode\Recall\Protocol\RespWriter;
-use DefectiveCode\Recall\Protocol\Types\Push;
 use DefectiveCode\Recall\Protocol\Types\Error;
 use DefectiveCode\Recall\Protocol\Types\Integer;
 use DefectiveCode\Recall\Protocol\Types\RespNull;
@@ -29,7 +29,7 @@ class InvalidationSubscriber
     protected bool $subscribed = false;
 
     /**
-     * @param  array{host: string, port: int, password?: string|null, username?: string|null, database?: int, timeout?: float, scheme?: string, tracking_prefixes?: array<string>}  $config
+     * @param  array{host: string, port: int, password?: string|null, username?: string|null, database?: int, timeout?: float, scheme?: string, tracking_prefixes: array<string>}  $config
      */
     public function __construct(
         protected array $config,
@@ -72,30 +72,27 @@ class InvalidationSubscriber
             throw new ConnectionException('Not connected to Redis server');
         }
 
-        $prefixes = $this->config['tracking_prefixes'] ?? [];
+        $socket->write($this->writer->trackingBroadcast($this->connectionId, $this->config['tracking_prefixes']));
+        $response = $parser->parse();
 
-        if ($prefixes !== []) {
-            $this->enableBroadcastTracking($socket, $parser, $prefixes);
+        if ($response instanceof Error) {
+            throw new ConnectionException("Failed to enable CLIENT TRACKING on the subscriber: {$response->getValue()}");
         }
 
         $command = $this->writer->subscribe(self::INVALIDATION_CHANNEL);
         $socket->write($command);
 
-        $reply = $parser->parse();
+        $response = $parser->parse();
 
-        if (! $this->isSubscribeConfirmation($reply)) {
-            $detail = $reply instanceof Error ? $reply->getValue() : 'unexpected reply';
-            $this->close();
-
-            throw new ConnectionException("Failed to subscribe to the invalidation channel: {$detail}");
+        if ($response instanceof Error) {
+            throw new ConnectionException("Failed to subscribe to the invalidation channel: {$response->getValue()}");
         }
 
-        $socket->setNonBlocking();
         $this->subscribed = true;
     }
 
     /**
-     * Read all pending invalidation messages (non-blocking).
+     * Read all pending invalidation messages.
      *
      * @return array<string> List of invalidated keys, or ['__flush_all__'] for FLUSHALL/FLUSHDB
      */
@@ -112,8 +109,10 @@ class InvalidationSubscriber
                 $message = $this->parser->parse();
                 $keys = $this->parseInvalidationMessage($message);
                 $invalidatedKeys = array_merge($invalidatedKeys, $keys);
-            } catch (\Throwable) {
-                break;
+            } catch (Throwable) {
+                $this->close();
+
+                return ['__flush_all__'];
             }
         }
 
@@ -132,33 +131,6 @@ class InvalidationSubscriber
     public function isConnected(): bool
     {
         return $this->socket !== null && $this->socket->isConnected();
-    }
-
-    protected function isSubscribeConfirmation(mixed $reply): bool
-    {
-        if (! $reply instanceof RespArray && ! $reply instanceof Push) {
-            return false;
-        }
-
-        $first = $reply->getElements()[0] ?? null;
-
-        return $first instanceof BulkString && strtolower($first->getValue()) === 'subscribe';
-    }
-
-    /**
-     * @param  array<string>  $prefixes
-     */
-    protected function enableBroadcastTracking(StreamSocket $socket, RespParser $parser, array $prefixes): void
-    {
-        $socket->write($this->writer->trackingBroadcast($this->connectionId, $prefixes));
-
-        $response = $parser->parse();
-
-        if ($response instanceof Error) {
-            $this->close();
-
-            throw new ConnectionException("Failed to enable CLIENT TRACKING on the subscriber: {$response->getValue()}");
-        }
     }
 
     protected function fetchConnectionId(StreamSocket $socket, RespParser $parser): void
