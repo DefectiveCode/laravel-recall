@@ -8,6 +8,7 @@ use DefectiveCode\Recall\RecallManager;
 use Laravel\Octane\Events\TaskReceived;
 use Laravel\Octane\Events\TickReceived;
 use Laravel\Octane\Events\RequestReceived;
+use Laravel\Octane\Listeners\GiveNewApplicationInstanceToLogManager;
 
 class ProcessInvalidations
 {
@@ -17,6 +18,8 @@ class ProcessInvalidations
 
     public function handle(RequestReceived|TickReceived|TaskReceived $event): void
     {
+        (new GiveNewApplicationInstanceToLogManager)->handle($event);
+
         $this->manager->tryProcessInvalidations();
     }
 }

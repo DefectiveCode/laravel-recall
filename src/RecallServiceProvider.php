@@ -49,7 +49,7 @@ class RecallServiceProvider extends ServiceProvider
         ], 'recall-config');
 
         $this->registerCacheDriver();
-        $this->app->booted(fn () => $this->registerOctaneListeners());
+        $this->registerOctaneListeners();
         $this->registerQueueListeners();
     }
 

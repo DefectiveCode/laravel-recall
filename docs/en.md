@@ -217,6 +217,9 @@ exception as Laravel's Redis store. To keep them working, use Laravel's `failove
 
 Then set `CACHE_STORE=failover` in your `.env` file.
 
+Values written during an outage are saved to the next store, not to Redis. Redis may return older values after it
+recovers.
+
 If Redis accepts connections but does not respond, a worker that needs to reconnect waits for the connection to time out.
 Set `timeout` and `read_timeout` on the Redis connection used by your cache store to limit this delay.
 
