@@ -97,24 +97,35 @@ Cache::store('recall')->forget('key');
 This example uses `'cache_prefixes' => ['users:']`, so only keys starting with `users:` are cached locally:
 
 ```text
-┌────────┐                       ┌─────────┐                       ┌─────────┐
-│        │ 1. get users:1        │         │ 2. first read only    │         │
-│        │──────────────────────>│         │──────────────────────>│         │
-│        │                       │  Local  │                       │         │
-│ Worker │                       │  cache  │ 3. users:1 changed    │  Redis  │
-│        │                       │         │<──────────────────────│         │
-│        │                       └─────────┘                       │         │
-│        │ 4. get reports:1 (prefix does not match)                │         │
-│        │────────────────────────────────────────────────────────>│         │
-└────────┘                                                         └─────────┘
+                 Worker              Local cache                Redis
+                    │                     │                       │
+1. First request    │── get users:1 ─────>│── not cached yet ────>│
+                    │<─ value ────────────│<─ value, saved ───────│
+                    │                     │                       │
+2. Second request   │── get users:1 ─────>│                       │
+                    │<─ value ────────────│  Redis not contacted  │
+                    │                     │                       │
+3. Third request    │── get users:1 ─────>│                       │
+                    │<─ value ────────────│  Redis not contacted  │
+                    │                     │                       │
+4. Value changes    │                     │<─ users:1 changed ────│
+                    │                     │  local copy removed   │
+                    │                     │                       │
+5. Next request     │── get users:1 ─────>│── not cached ────────>│
+                    │<─ new value ────────│<─ new value, saved ───│
+                    │                     │                       │
+6. Other prefix     │── get reports:1 ───────────────────────────>│
+                    │<─ value, never saved locally ───────────────│
 ```
 
-1. **Read**: Recall looks for the value in the local cache first. If it is there, Redis is not contacted.
-2. **First Read**: If there is no local copy, the value is read from Redis and saved locally for next time.
-3. **Change**: When any application changes the key, Redis tells every worker that caches locally. The local copy is
-   removed, and the next read gets the new value from Redis.
-4. **Other Keys**: Keys that do not match a prefix always go directly to Redis. If `cache_prefixes` is empty, every key is
-   cached locally.
+- **Request 1**: There is no local copy yet, so the value is read from Redis and saved locally.
+- **Requests 2 and 3**: The value comes from the local cache. This continues until the value changes, expires or is
+  removed to make room.
+- **Step 4**: When any application changes the key, Redis tells every worker that caches locally, and the local copy is
+  removed.
+- **Request 5**: The new value is read from Redis and saved locally again.
+- **Request 6**: Keys that do not match a prefix always go directly to Redis. If `cache_prefixes` is empty, every key is
+  cached locally.
 
 Octane workers check for changes at the start of each request or task. Queue workers check before each job and before
 each local read.
