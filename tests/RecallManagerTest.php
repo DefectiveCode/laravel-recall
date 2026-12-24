@@ -258,7 +258,7 @@ class RecallManagerTest extends TestCase
     public function testItDiscardsLocalValuesAfterTheInvalidationConnectionDrops(): void
     {
         $subscriber = Mockery::mock(InvalidationSubscriber::class);
-        $subscriber->shouldReceive('isConnected')->andReturn(true, true, false, true);
+        $subscriber->shouldReceive('isConnected')->andReturn(true, true, true, false, true);
         $subscriber->shouldReceive('close')->twice();
         $subscriber->shouldReceive('connect')->twice();
         $subscriber->shouldReceive('subscribe')->twice();

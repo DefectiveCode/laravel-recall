@@ -143,7 +143,7 @@ Laravel's `until()` dispatch before Recall runs, and that worker then reads and 
 
 Every process that caches locally opens its own Redis connection for invalidations, separate from Laravel's. Tracking is
 enabled on that connection, so Laravel reconnecting to Redis never affects it. If the invalidation connection drops,
-Recall reconnects and discards what it had cached locally before serving more local hits.
+Recall notices the next time it processes invalidations, reconnects, and stops using what it had cached locally before.
 
 Redis sends each of these connections a message for every change to a key under your cache store's prefix. If your
 application writes to the cache heavily, set `cache_prefixes` to limit both what is cached locally and how many messages
@@ -289,12 +289,11 @@ If you need to manually process invalidations (e.g., in a long-running process):
 use DefectiveCode\Recall\RecallManager;
 
 $manager = app(RecallManager::class);
-$manager->activate();
 $manager->processInvalidations();
 ```
 
-Call `processInvalidations()` regularly, such as once per loop. Until `activate()` is called, the process reads and writes
-Redis directly.
+The first call turns on local caching for the process. Call it regularly, such as once per loop, so the process keeps
+seeing changes.
 
 ## Flushing Local Cache
 
@@ -307,7 +306,7 @@ $manager = app(RecallManager::class);
 $manager->flushLocalCache();
 ```
 
-With a shared Swoole Table, this only affects the current worker.
+With APCu or a shared Swoole Table, this clears the cache for every worker on the server.
 
 ## Connection Management
 
@@ -329,8 +328,8 @@ $manager->disconnect();
 
 ## Worker Request Limits
 
-Laravel Octane cycles workers after a configurable number of requests to prevent memory leaks. When a worker cycles, its
-local cache is cleared. Increasing this limit allows Recall's local cache to persist longer, improving cache hit rates.
+Laravel Octane cycles workers after a configurable number of requests to prevent memory leaks. When a worker cycles, a
+per-worker Swoole Table is cleared, and with a shared table the new worker re-reads each key once. Increasing this limit allows Recall's local cache to persist longer, improving cache hit rates.
 
 In your `config/octane.php`:
 
@@ -440,7 +439,7 @@ Cache::store('recall')->put("blog:comments:{$postId}", $comments, 3600);
 
 ## Redis Cluster Mode
 
-Recall does not support Redis Cluster mode. The `CLIENT TRACKING` command's `REDIRECT` option requires the invalidation connection to be on the Redis node that holds the keys. In a cluster, keys are distributed across multiple nodes based on hash slots, making it impossible to receive invalidations for keys stored on different nodes.
+Recall does not support Redis Cluster mode. Recall listens for invalidations on a single Redis node. In a cluster, keys are distributed across multiple nodes based on hash slots, making it impossible to receive invalidations for keys stored on different nodes.
 
 For clustered Redis deployments, consider:
 

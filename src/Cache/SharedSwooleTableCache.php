@@ -58,9 +58,14 @@ class SharedSwooleTableCache extends SwooleTableCache implements FencedLocalCach
 
     public function flush(): bool
     {
-        $this->trustedFrom = hrtime(true);
+        $this->ignoreEarlierRows();
 
-        return true;
+        return parent::flush();
+    }
+
+    public function ignoreEarlierRows(): void
+    {
+        $this->trustedFrom = hrtime(true);
     }
 
     /**

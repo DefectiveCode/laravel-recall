@@ -196,17 +196,25 @@ class RecallManager
 
         $this->trackingEnabled = true;
 
-        if ($this->getLocalCache() instanceof SharedSwooleTableCache) {
-            $this->flushLocalCache();
+        $localCache = $this->getLocalCache();
+
+        if ($localCache instanceof SharedSwooleTableCache) {
+            $localCache->ignoreEarlierRows();
         }
     }
 
     public function processInvalidations(): void
     {
+        $this->activate();
+
         if (! $this->trackingEnabled || ! $this->isConnected()) {
             $this->trackingEnabled = false;
             $this->enableTracking();
-            $this->flushLocalCache();
+
+            if (! $this->getLocalCache() instanceof SharedSwooleTableCache) {
+                $this->flushLocalCache();
+            }
+
             $this->getTracker()->clearPendingRequests();
         }
 

@@ -17,7 +17,6 @@ class ProcessInvalidations
 
     public function handle(RequestReceived|TickReceived|TaskReceived $event): void
     {
-        $this->manager->activate();
         $this->manager->processInvalidations();
     }
 }

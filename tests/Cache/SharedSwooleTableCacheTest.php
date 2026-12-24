@@ -111,7 +111,7 @@ class SharedSwooleTableCacheTest extends TestCase
         $oldWorker->put('k', 'v1');
 
         $newWorker = $this->cache();
-        $newWorker->flush();
+        $newWorker->ignoreEarlierRows();
         $oldWorker->putFenced('late', 'v1', $fence);
 
         $this->assertNull($newWorker->get('k'));
@@ -122,6 +122,18 @@ class SharedSwooleTableCacheTest extends TestCase
 
         $this->assertSame('v2', $newWorker->get('k'));
         $this->assertSame('v2', $oldWorker->get('k'));
+    }
+
+    public function testItFreesTheTableOnFlush(): void
+    {
+        $cache = $this->cache();
+        $cache->put('a', 1);
+        $cache->put('b', 2);
+
+        $cache->flush();
+
+        $this->assertSame(0, $this->data->count());
+        $this->assertNull($cache->get('a'));
     }
 
     public function testItSkipsTheFillWhenTheDataTableIsFull(): void

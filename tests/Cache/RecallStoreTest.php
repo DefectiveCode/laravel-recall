@@ -538,6 +538,24 @@ class RecallStoreTest extends TestCase
         $this->assertSame('fresh', (new RecallStore($redisStore, $cache, $manager))->get('key'));
     }
 
+    public function testItCompletesThePendingRequestWhenRedisHasNoValue(): void
+    {
+        $redisStore = $this->redisStoreWithPrefix();
+        $redisStore->shouldReceive('get')->with('missing')->once()->andReturn(null);
+
+        $tracker = Mockery::mock(ClientTracker::class);
+        $tracker->shouldReceive('registerPendingRequest')->andReturn($pendingRequest = new PendingRequest('p:missing'));
+        $tracker->shouldReceive('completePendingRequest')->with($pendingRequest)->once()->andReturn(true);
+
+        $manager = $this->activeManager();
+        $manager->shouldReceive('getTracker')->andReturn($tracker);
+
+        $localCache = Mockery::mock(LocalCacheInterface::class, ['get' => null]);
+        $localCache->shouldNotReceive('put');
+
+        $this->assertNull((new RecallStore($redisStore, $localCache, $manager))->get('missing'));
+    }
+
     public function testItAcceptsIntegerKeysOnWrite(): void
     {
         $redisStore = $this->redisStoreWithPrefix();

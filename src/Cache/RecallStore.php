@@ -72,7 +72,7 @@ class RecallStore implements LockProvider, Store
         $pendingRequest = $this->manager->getTracker()->registerPendingRequest($redisKey);
         $value = $this->redisStore->get($key);
 
-        if ($value !== null && $this->manager->getTracker()->completePendingRequest($pendingRequest)) {
+        if ($this->manager->getTracker()->completePendingRequest($pendingRequest) && $value !== null) {
             if ($fence !== null) {
                 $localCache->putFenced($redisKey, $value, $fence);
             } else {

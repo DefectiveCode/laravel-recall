@@ -106,9 +106,7 @@ class InvalidationSubscriber
 
         while ($this->socket->hasData()) {
             try {
-                $message = $this->parser->parse();
-                $keys = $this->parseInvalidationMessage($message);
-                $invalidatedKeys = array_merge($invalidatedKeys, $keys);
+                array_push($invalidatedKeys, ...$this->parseInvalidationMessage($this->parser->parse()));
             } catch (Throwable) {
                 $this->close();
 
