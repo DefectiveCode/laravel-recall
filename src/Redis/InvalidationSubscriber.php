@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DefectiveCode\Recall\Redis;
 
+use Throwable;
 use DefectiveCode\Recall\Protocol\RespParser;
 use DefectiveCode\Recall\Protocol\RespWriter;
 use DefectiveCode\Recall\Protocol\Types\Error;
@@ -28,7 +29,7 @@ class InvalidationSubscriber
     protected bool $subscribed = false;
 
     /**
-     * @param  array{host: string, port: int, password?: string|null, username?: string|null, database?: int, timeout?: float, scheme?: string}  $config
+     * @param  array{host: string, port: int, password?: string|null, username?: string|null, database?: int, timeout?: float, scheme?: string, tls_options?: array<string, mixed>, tracking_prefixes: array<string>}  $config
      */
     public function __construct(
         protected array $config,
@@ -43,6 +44,7 @@ class InvalidationSubscriber
             $this->config['port'],
             $this->config['timeout'] ?? 5.0,
             $this->config['scheme'] ?? 'tcp',
+            $this->config['tls_options'] ?? [],
         );
 
         $socket->connect();
@@ -64,20 +66,34 @@ class InvalidationSubscriber
             return;
         }
 
-        if ($this->socket === null || $this->parser === null) {
+        $socket = $this->socket;
+        $parser = $this->parser;
+
+        if ($socket === null || $parser === null) {
             throw new ConnectionException('Not connected to Redis server');
         }
 
-        $command = $this->writer->subscribe(self::INVALIDATION_CHANNEL);
-        $this->socket->write($command);
+        $socket->write($this->writer->trackingBroadcast($this->connectionId, $this->config['tracking_prefixes']));
+        $response = $parser->parse();
 
-        $this->parser->parse();
-        $this->socket->setNonBlocking();
+        if ($response instanceof Error) {
+            throw new ConnectionException("Failed to enable CLIENT TRACKING on the subscriber: {$response->getValue()}");
+        }
+
+        $command = $this->writer->subscribe(self::INVALIDATION_CHANNEL);
+        $socket->write($command);
+
+        $response = $parser->parse();
+
+        if ($response instanceof Error) {
+            throw new ConnectionException("Failed to subscribe to the invalidation channel: {$response->getValue()}");
+        }
+
         $this->subscribed = true;
     }
 
     /**
-     * Read all pending invalidation messages (non-blocking).
+     * Read all pending invalidation messages.
      *
      * @return array<string> List of invalidated keys, or ['__flush_all__'] for FLUSHALL/FLUSHDB
      */
@@ -91,11 +107,11 @@ class InvalidationSubscriber
 
         while ($this->socket->hasData()) {
             try {
-                $message = $this->parser->parse();
-                $keys = $this->parseInvalidationMessage($message);
-                $invalidatedKeys = array_merge($invalidatedKeys, $keys);
-            } catch (\Throwable) {
-                break;
+                array_push($invalidatedKeys, ...$this->parseInvalidationMessage($this->parser->parse()));
+            } catch (Throwable) {
+                $this->close();
+
+                return ['__flush_all__'];
             }
         }
 

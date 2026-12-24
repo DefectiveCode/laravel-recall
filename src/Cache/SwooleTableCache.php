@@ -47,32 +47,12 @@ class SwooleTableCache implements LocalCacheInterface
             return null;
         }
 
-        if ($row['expires_at'] > 0 && $row['expires_at'] < time()) {
-            $this->table->del($hashedKey);
-
-            return null;
-        }
-
-        return unserialize($row['value']);
+        return $this->isFresh($hashedKey, $row) ? unserialize($row['value']) : null;
     }
 
     public function put(string $key, mixed $value, int $ttl = 0): bool
     {
-        $effectiveTtl = $ttl > 0 ? $ttl : $this->defaultTtl;
-        $expiresAt = $effectiveTtl > 0 ? time() + $effectiveTtl : 0;
-
-        $serialized = serialize($value);
-
-        if (strlen($serialized) > $this->valueSize) {
-            $this->table->del($this->hashKey($key));
-
-            return false;
-        }
-
-        return $this->table->set($this->hashKey($key), [
-            'value' => $serialized,
-            'expires_at' => $expiresAt,
-        ]);
+        return $this->store($key, $value, $ttl);
     }
 
     public function forget(string $key): bool
@@ -94,6 +74,37 @@ class SwooleTableCache implements LocalCacheInterface
         }
 
         return true;
+    }
+
+    /**
+     * @param  array<string, int>  $columns
+     */
+    protected function store(string $key, mixed $value, int $ttl, array $columns = []): bool
+    {
+        $hashedKey = $this->hashKey($key);
+        $serialized = serialize($value);
+
+        if (strlen($serialized) > $this->valueSize) {
+            $this->table->del($hashedKey);
+
+            return false;
+        }
+
+        $effectiveTtl = $ttl > 0 ? $ttl : $this->defaultTtl;
+
+        return @$this->table->set($hashedKey, [
+            'value' => $serialized,
+            'expires_at' => $effectiveTtl > 0 ? time() + $effectiveTtl : 0,
+            ...$columns,
+        ]);
+    }
+
+    /**
+     * @param  array{value: string, expires_at: int}  $row
+     */
+    protected function isFresh(string $hashedKey, array $row): bool
+    {
+        return $row['expires_at'] === 0 || $row['expires_at'] >= time();
     }
 
     protected function hashKey(string $key): string

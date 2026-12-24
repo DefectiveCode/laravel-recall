@@ -6,20 +6,29 @@ namespace DefectiveCode\Recall;
 
 use Illuminate\Cache\Repository;
 use Illuminate\Cache\CacheManager;
+use Illuminate\Queue\Events\Looping;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Octane\Events\TaskReceived;
 use Laravel\Octane\Events\TickReceived;
 use Laravel\Octane\Events\WorkerStarting;
 use Laravel\Octane\Events\WorkerStopping;
+use Illuminate\Queue\Events\JobProcessing;
 use Laravel\Octane\Events\RequestReceived;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Contracts\Foundation\Application;
 use DefectiveCode\Recall\Listeners\WarmConnections;
 use DefectiveCode\Recall\Listeners\CloseConnections;
 use DefectiveCode\Recall\Listeners\ProcessInvalidations;
+use DefectiveCode\Recall\Listeners\ProcessQueueInvalidations;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Queue\Events\WorkerStopping as QueueWorkerStopping;
 
 class RecallServiceProvider extends ServiceProvider
 {
+    public const DATA_TABLE = 'recall';
+
+    public const EPOCH_TABLE = 'recall_epochs';
+
     public function register(): void
     {
         $this->mergeConfigFrom(__DIR__.'/../config/recall.php', 'recall');
@@ -29,6 +38,8 @@ class RecallServiceProvider extends ServiceProvider
         });
 
         $this->app->alias(RecallManager::class, 'recall');
+
+        $this->registerOctaneTables();
     }
 
     public function boot(): void
@@ -39,6 +50,39 @@ class RecallServiceProvider extends ServiceProvider
 
         $this->registerCacheDriver();
         $this->registerOctaneListeners();
+        $this->registerQueueListeners();
+    }
+
+    protected function registerOctaneTables(): void
+    {
+        $config = $this->app->make(ConfigRepository::class);
+
+        if (
+            ! ($config->get('recall.enabled') ?? true)
+            || ! $config->get('recall.local_cache.shared', false)
+            || $config->get('recall.local_cache.driver') !== 'swoole'
+        ) {
+            return;
+        }
+
+        /** @var int|string $tableSize */
+        $tableSize = $config->get('recall.local_cache.table_size', 65536);
+        /** @var int|string $valueSize */
+        $valueSize = $config->get('recall.local_cache.value_size', 8192);
+
+        /** @var array<string, array<string, string>> $tables */
+        $tables = $config->get('octane.tables', []);
+
+        $config->set('octane.tables', [
+            ...$tables,
+            self::DATA_TABLE.':'.$tableSize => [
+                'value' => 'string:'.$valueSize,
+                'expires_at' => 'int',
+                'epoch' => 'int',
+                'read_at' => 'int',
+            ],
+            self::EPOCH_TABLE.':'.((int) $tableSize * 2) => ['epoch' => 'int'],
+        ]);
     }
 
     protected function registerCacheDriver(): void
@@ -70,11 +114,29 @@ class RecallServiceProvider extends ServiceProvider
         }
 
         $events->listen(RequestReceived::class, ProcessInvalidations::class);
+        $events->listen(TaskReceived::class, ProcessInvalidations::class);
 
         if ($config->get('recall.listeners.tick') ?? false) {
             $events->listen(TickReceived::class, ProcessInvalidations::class);
         }
 
         $events->listen(WorkerStopping::class, CloseConnections::class);
+    }
+
+    protected function registerQueueListeners(): void
+    {
+        $config = $this->app->make(ConfigRepository::class);
+
+        if (! ($config->get('recall.enabled') ?? true) || ! ($config->get('recall.listeners.queue') ?? true)) {
+            return;
+        }
+
+        $this->app->make(RecallManager::class);
+
+        $events = $this->app->make(Dispatcher::class);
+
+        $events->listen(Looping::class, ProcessQueueInvalidations::class);
+        $events->listen(JobProcessing::class, ProcessQueueInvalidations::class);
+        $events->listen(QueueWorkerStopping::class, CloseConnections::class);
     }
 }

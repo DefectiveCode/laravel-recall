@@ -13,11 +13,15 @@ class StreamSocket
 
     protected bool $connected = false;
 
+    /**
+     * @param  array<string, mixed>  $tlsOptions
+     */
     public function __construct(
         protected string $host,
         protected int $port,
         protected float $timeout = 5.0,
         protected string $scheme = 'tcp',
+        protected array $tlsOptions = [],
     ) {}
 
     public function connect(): void
@@ -34,6 +38,7 @@ class StreamSocket
             $errstr,
             $this->timeout,
             STREAM_CLIENT_CONNECT,
+            stream_context_create(['ssl' => $this->tlsOptions]),
         );
 
         if ($socket === false) {
@@ -52,13 +57,6 @@ class StreamSocket
         );
 
         $this->connected = true;
-    }
-
-    public function setNonBlocking(): void
-    {
-        if ($this->socket !== null) {
-            stream_set_blocking($this->socket, false);
-        }
     }
 
     public function write(string $data): int

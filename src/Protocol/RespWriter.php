@@ -44,6 +44,17 @@ class RespWriter
         return $this->command('CLIENT', ['ID']);
     }
 
+    /**
+     * @param  array<string>  $prefixes
+     */
+    public function trackingBroadcast(int $redirectId, array $prefixes): string
+    {
+        return $this->command('CLIENT', [
+            'TRACKING', 'ON', 'REDIRECT', $redirectId, 'BCAST',
+            ...array_merge(...array_map(fn (string $prefix): array => ['PREFIX', $prefix], $prefixes)),
+        ]);
+    }
+
     public function subscribe(string ...$channels): string
     {
         return $this->command('SUBSCRIBE', $channels);

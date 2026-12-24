@@ -5,19 +5,28 @@ declare(strict_types=1);
 namespace DefectiveCode\Recall\Tests;
 
 use Mockery;
-use ReflectionClass;
+use Swoole\Table;
+use ReflectionMethod;
 use RuntimeException;
+use ReflectionProperty;
+use Swoole\Http\Server;
 use Illuminate\Redis\RedisManager;
 use Predis\Command\CommandInterface;
+use Laravel\Octane\Swoole\WorkerState;
 use DefectiveCode\Recall\RecallManager;
 use DefectiveCode\Recall\Cache\LocalCache;
+use Illuminate\Support\Facades\Exceptions;
 use DefectiveCode\Recall\Cache\RecallStore;
 use Illuminate\Redis\Connections\Connection;
+use PHPUnit\Framework\Attributes\DataProvider;
+use DefectiveCode\Recall\Cache\ArrayLocalCache;
 use DefectiveCode\Recall\Cache\SwooleTableCache;
 use DefectiveCode\Recall\Tracking\ClientTracker;
 use Predis\Command\Processor\ProcessorInterface;
+use DefectiveCode\Recall\Cache\SharedSwooleTableCache;
 use DefectiveCode\Recall\Redis\InvalidationSubscriber;
 use Mockery\Adapter\Phpunit\MockeryPHPUnitIntegration;
+use DefectiveCode\Recall\Exceptions\ConnectionException;
 
 class RecallManagerTest extends TestCase
 {
@@ -66,7 +75,7 @@ class RecallManagerTest extends TestCase
 
     public function testGetSubscriberReturnsInstance(): void
     {
-        $this->configureRedis();
+        $this->configurePredis('');
 
         $manager = app()->make(RecallManager::class);
         $subscriber = $manager->getSubscriber();
@@ -76,7 +85,7 @@ class RecallManagerTest extends TestCase
 
     public function testGetSubscriberLazyInitialization(): void
     {
-        $this->configureRedis();
+        $this->configurePredis('');
 
         $manager = app()->make(RecallManager::class);
 
@@ -96,7 +105,7 @@ class RecallManagerTest extends TestCase
         $this->assertInstanceOf(LocalCache::class, $localCache);
     }
 
-    public function testGetLocalCacheReturnsSwooleWhenConfigured(): void
+    public function testItGetLocalCacheReturnsSwooleWhenConfigured(): void
     {
         $this->requireSwoole();
 
@@ -120,7 +129,7 @@ class RecallManagerTest extends TestCase
 
     public function testGetTrackerReturnsClientTracker(): void
     {
-        $this->configureRedis();
+        $this->configurePredis('');
 
         $manager = app()->make(RecallManager::class);
         $tracker = $manager->getTracker();
@@ -130,7 +139,7 @@ class RecallManagerTest extends TestCase
 
     public function testGetTrackerLazyInitialization(): void
     {
-        $this->configureRedis();
+        $this->configurePredis('');
 
         $manager = app()->make(RecallManager::class);
 
@@ -187,46 +196,183 @@ class RecallManagerTest extends TestCase
         $this->assertFalse($manager->isConnected());
     }
 
-    public function testBuildTrackingArgsWithoutPrefixes(): void
+    public function testItTracksTheWholeStorePrefixWithoutCachePrefixes(): void
     {
-        $this->configureRedis();
-
-        $manager = app()->make(RecallManager::class);
-
-        $reflection = new ReflectionClass($manager);
-        $method = $reflection->getMethod('buildTrackingArgs');
-
-        /** @var array<string> $args */
-        $args = $method->invoke($manager, 123, [], Mockery::mock(Connection::class));
-
-        $this->assertEquals(['CLIENT', 'TRACKING', 'ON', 'REDIRECT', '123'], $args);
+        $this->assertSame(['laravel_cache_'], $this->trackingPrefixes([]));
     }
 
-    public function testBuildTrackingArgsWithPrefixes(): void
+    public function testItTracksOnlyTheConfiguredCachePrefixes(): void
     {
-        $this->configureRedis();
+        $this->assertSame(['laravel_cache_users:', 'laravel_cache_settings:'], $this->trackingPrefixes(['users:', 'settings:']));
+    }
+
+    /**
+     * @param  array<string>  $cachePrefixes
+     */
+    protected function trackingPrefixes(array $cachePrefixes): mixed
+    {
+        $this->configurePredis('');
         config()->set('cache.stores.redis.prefix', 'laravel_cache_');
+        config()->set('recall.cache_prefixes', $cachePrefixes);
 
-        $manager = app()->make(RecallManager::class);
+        return (new ReflectionMethod(RecallManager::class, 'trackingPrefixes'))->invoke(app()->make(RecallManager::class));
+    }
 
-        $reflection = new ReflectionClass($manager);
-        $method = $reflection->getMethod('buildTrackingArgs');
+    public function testItUsesABoundedArrayCacheInQueueMode(): void
+    {
+        config()->set('recall.queue.max_entries', 1);
 
-        $mockConnection = Mockery::mock(Connection::class);
+        $manager = $this->queueManager();
+        $cache = $manager->getLocalCache();
+        $cache->put('a', 1);
+        $cache->put('b', 2);
 
-        /** @var array<string> $args */
-        $args = $method->invoke($manager, 123, ['users:', 'settings:'], $mockConnection);
+        $this->assertTrue($manager->isQueueMode());
+        $this->assertInstanceOf(ArrayLocalCache::class, $cache);
+        $this->assertNull($cache->get('a'));
+        $this->assertSame(2, $cache->get('b'));
+    }
 
-        $this->assertEquals('CLIENT', $args[0]);
-        $this->assertEquals('TRACKING', $args[1]);
-        $this->assertEquals('ON', $args[2]);
-        $this->assertEquals('REDIRECT', $args[3]);
-        $this->assertEquals('123', $args[4]);
-        $this->assertEquals('BCAST', $args[5]);
-        $this->assertEquals('PREFIX', $args[6]);
-        $this->assertStringEndsWith('users:', $args[7]);
-        $this->assertEquals('PREFIX', $args[8]);
-        $this->assertStringEndsWith('settings:', $args[9]);
+    public function testItDoesNotEnterQueueModeWhenAlreadyActive(): void
+    {
+        $manager = new RecallManager(app());
+        $manager->activate();
+        $manager->activateForQueue();
+
+        $this->assertTrue($manager->isActive());
+        $this->assertFalse($manager->isQueueMode());
+    }
+
+    public function testItResetsQueueStateInAForkedProcess(): void
+    {
+        $manager = $this->queueManager();
+        (new ReflectionProperty(RecallManager::class, 'activePid'))->setValue($manager, getmypid() + 1);
+
+        $this->assertFalse($manager->isActive());
+
+        $manager->activateForQueue();
+
+        $this->assertTrue($manager->isQueueMode());
+    }
+
+    public function testItDiscardsLocalValuesAfterTheInvalidationConnectionDrops(): void
+    {
+        $subscriber = Mockery::mock(InvalidationSubscriber::class);
+        $subscriber->shouldReceive('isConnected')->andReturn(true, true, true, false, true);
+        $subscriber->shouldReceive('close')->twice();
+        $subscriber->shouldReceive('connect')->twice();
+        $subscriber->shouldReceive('subscribe')->twice();
+        $subscriber->shouldReceive('readInvalidations')->andReturn([]);
+
+        $manager = $this->queueManager($subscriber);
+        $manager->processInvalidations();
+        $manager->getLocalCache()->put('k', 'v');
+
+        $manager->processInvalidations();
+        $this->assertSame('v', $manager->getLocalCache()->get('k'));
+
+        $manager->processInvalidations();
+        $this->assertNull($manager->getLocalCache()->get('k'));
+    }
+
+    public function testItFallsBackToRedisAndReportsAnOutageOnce(): void
+    {
+        $exceptions = Exceptions::fake();
+        $subscriber = Mockery::mock(InvalidationSubscriber::class);
+        $subscriber->shouldReceive('close');
+        $subscriber->shouldReceive('connect')->andThrow(new ConnectionException('down'));
+
+        $manager = $this->queueManager($subscriber);
+
+        $this->assertFalse($manager->processQueueInvalidations());
+        $this->assertFalse($manager->isActive());
+
+        $manager->activateForQueue();
+        $this->useSubscriber($manager, $subscriber);
+
+        $this->assertFalse($manager->processQueueInvalidations());
+        $exceptions->assertReportedCount(1);
+    }
+
+    protected function queueManager(?InvalidationSubscriber $subscriber = null): RecallManager
+    {
+        $manager = new RecallManager(app());
+        $manager->activateForQueue();
+        $this->useSubscriber($manager, $subscriber);
+
+        return $manager;
+    }
+
+    protected function useSubscriber(RecallManager $manager, ?InvalidationSubscriber $subscriber): void
+    {
+        (new ReflectionProperty(RecallManager::class, 'subscriber'))->setValue($manager, $subscriber);
+    }
+
+    public function testItSharesTheOctaneTablesWithoutCachePrefixes(): void
+    {
+        $this->configureShared(['recall' => $this->table(), 'recall_epochs' => $this->table()]);
+
+        $this->assertInstanceOf(SharedSwooleTableCache::class, app()->make(RecallManager::class)->getLocalCache());
+    }
+
+    public function testItUsesAPerWorkerTableWhenTheOctaneTablesDoNotExist(): void
+    {
+        $this->configureShared([]);
+
+        $this->assertNotInstanceOf(SharedSwooleTableCache::class, app()->make(RecallManager::class)->getLocalCache());
+    }
+
+    public function testItUsesAPerWorkerTableOutsideOctane(): void
+    {
+        $this->configureShared(['recall' => $this->table(), 'recall_epochs' => $this->table()]);
+        app()->offsetUnset(Server::class);
+
+        $this->assertNotInstanceOf(SharedSwooleTableCache::class, app()->make(RecallManager::class)->getLocalCache());
+    }
+
+    public function testItIgnoresSharedRowsFromBeforeAWorkerSubscribed(): void
+    {
+        $this->configureShared(['recall' => $this->table(), 'recall_epochs' => $this->table()]);
+        $subscriber = Mockery::mock(InvalidationSubscriber::class, ['close' => null, 'connect' => null, 'subscribe' => null]);
+
+        $previous = new RecallManager(app());
+        $previous->getLocalCache()->put('k', 'v1');
+
+        $manager = new RecallManager(app());
+        $this->useSubscriber($manager, $subscriber);
+        $manager->enableTracking();
+
+        $this->assertSame('v1', $previous->getLocalCache()->get('k'));
+        $this->assertNull($manager->getLocalCache()->get('k'));
+    }
+
+    /**
+     * @param  array<string, Table>  $tables
+     */
+    protected function configureShared(array $tables): void
+    {
+        $this->requireSwoole();
+        require_once __DIR__.'/../vendor/laravel/octane/bin/WorkerState.php';
+
+        config()->set('recall.local_cache.driver', 'swoole');
+        config()->set('recall.local_cache.shared', true);
+        app()->bind(Server::class, fn () => null);
+
+        $state = new WorkerState;
+        $state->tables = $tables;
+        app()->instance(WorkerState::class, $state);
+    }
+
+    protected function table(): Table
+    {
+        $table = new Table(64, 1);
+        $table->column('value', Table::TYPE_STRING, 1024);
+        $table->column('expires_at', Table::TYPE_INT);
+        $table->column('epoch', Table::TYPE_INT);
+        $table->column('read_at', Table::TYPE_INT);
+        $table->create();
+
+        return $table;
     }
 
     public function testGetFullPrefixWithStorePrefix(): void
@@ -281,50 +427,41 @@ class RecallManagerTest extends TestCase
         config()->set('cache.stores.redis.prefix', 'store_');
     }
 
-    public function testItExtractsSchemeFromRedisConfig(): void
+    /**
+     * @param  array<string, mixed>  $connection
+     * @param  array<string, mixed>  $expected
+     */
+    #[DataProvider('redisConnections')]
+    public function testItConnectsTheWayLaravelDoes(array $connection, array $expected): void
     {
         $this->configureRedis();
-        config()->set('database.redis.default.scheme', 'tls');
+        config()->set('database.redis.default', [...['host' => 'localhost', 'port' => 6379], ...$connection]);
 
-        $manager = app()->make(RecallManager::class);
+        /** @var array<string, mixed> $config */
+        $config = (new ReflectionMethod(RecallManager::class, 'getRedisConnectionConfig'))->invoke(new RecallManager(app()));
 
-        $reflection = new ReflectionClass($manager);
-        $method = $reflection->getMethod('getRedisConnectionConfig');
-
-        /** @var array{scheme: string} $config */
-        $config = $method->invoke($manager);
-
-        $this->assertEquals('tls', $config['scheme']);
+        $this->assertSame($expected, array_intersect_key($config, $expected));
     }
 
-    public function testItDefaultsSchemeToTcp(): void
+    /**
+     * @return array<string, array{array<string, mixed>, array<string, mixed>}>
+     */
+    public static function redisConnections(): array
     {
-        $this->configureRedis();
+        $verifyOff = ['verify_peer' => false];
 
-        $manager = app()->make(RecallManager::class);
-
-        $reflection = new ReflectionClass($manager);
-        $method = $reflection->getMethod('getRedisConnectionConfig');
-
-        /** @var array{scheme: string} $config */
-        $config = $method->invoke($manager);
-
-        $this->assertEquals('tcp', $config['scheme']);
-    }
-
-    public function testItExtractsSslScheme(): void
-    {
-        $this->configureRedis();
-        config()->set('database.redis.default.scheme', 'ssl');
-
-        $manager = app()->make(RecallManager::class);
-
-        $reflection = new ReflectionClass($manager);
-        $method = $reflection->getMethod('getRedisConnectionConfig');
-
-        /** @var array{scheme: string} $config */
-        $config = $method->invoke($manager);
-
-        $this->assertEquals('ssl', $config['scheme']);
+        return [
+            'url' => [['url' => 'redis://cache.test:6380/2'], ['host' => 'cache.test', 'port' => 6380, 'database' => 2, 'scheme' => 'tcp']],
+            'url with tls and credentials' => [['url' => 'rediss://app:123@cache.test:6380'], ['host' => 'cache.test', 'password' => '123', 'username' => 'app', 'scheme' => 'tls']],
+            'empty url' => [['url' => null], ['host' => 'localhost', 'password' => null, 'username' => null, 'scheme' => 'tcp']],
+            'scheme in the host' => [['host' => 'tls://cache.test'], ['host' => 'cache.test', 'scheme' => 'tls']],
+            'zero read timeout' => [['read_timeout' => 0, 'timeout' => 2], ['timeout' => 2.0]],
+            'no timeouts' => [['read_timeout' => 0, 'timeout' => 0], ['timeout' => 5.0]],
+            'unlimited read timeout' => [['read_timeout' => -1], ['timeout' => -1.0]],
+            'stream context' => [['context' => ['stream' => $verifyOff]], ['tls_options' => $verifyOff]],
+            'ssl context' => [['context' => ['ssl' => $verifyOff]], ['tls_options' => $verifyOff]],
+            'flat context' => [['context' => $verifyOff], ['tls_options' => $verifyOff]],
+            'predis ssl options' => [['ssl' => $verifyOff], ['tls_options' => $verifyOff]],
+        ];
     }
 }

@@ -75,13 +75,6 @@ class StreamSocketTest extends TestCase
         $this->assertFalse($this->socket->isConnected());
     }
 
-    public function testSetNonBlockingWhenNotConnected(): void
-    {
-        $this->socket->setNonBlocking();
-
-        $this->assertFalse($this->socket->isConnected());
-    }
-
     public function testItDefaultsToTcpScheme(): void
     {
         $socket = new StreamSocket('127.0.0.1', 6379);
