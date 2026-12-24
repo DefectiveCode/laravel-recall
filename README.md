@@ -79,7 +79,7 @@ You may read the [documentation on our website](https://www.defectivecode.com/pa
 ## Development
 
 Use PHP 8.5 or newer, Composer 2, and Bun 1.4.5. The test suite and static analysis need the `apcu`, `swoole`, and `redis` extensions, with
-`apc.enable_cli=1`. Install development dependencies with the discovery hook enabled:
+`apc.enable_cli=1`, and a Redis server on `127.0.0.1:6379`. Install development dependencies with the discovery hook enabled:
 
 ```sh
 composer install
