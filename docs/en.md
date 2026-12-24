@@ -131,7 +131,10 @@ To use local caching in your own long-running process, see
 Queue workers cache values locally by default. No extra setup is required, and you do not need APCu or Swoole.
 
 Each worker keeps its own cache in PHP memory. The cache is not shared with other workers and is cleared when the worker
-stops. The `local_cache.driver` option only applies to Octane.
+stops.
+
+The `local_cache.driver` option only applies to Octane. Queue workers run as separate PHP processes, so they cannot share
+APCu memory or a Swoole Table.
 
 By default, each worker stores up to 1,000 values. When the cache is full, the least recently used value is removed. You
 can change the limit in your `.env` file:
@@ -236,8 +239,8 @@ This is useful when you have high-volume keys that change frequently and shouldn
 
 ### APCu Driver (Default)
 
-The APCu driver works with every Octane server (Swoole, RoadRunner, FrankenPHP). It stores cached
-values in shared memory accessible to all PHP processes.
+The APCu driver works with every Octane server. On Swoole and FrankenPHP, all workers on a server share one cache. On
+RoadRunner, each worker has its own.
 
 **Requirements:**
 
@@ -334,7 +337,8 @@ $manager = app(RecallManager::class);
 $manager->flushLocalCache();
 ```
 
-When using APCu or a shared Swoole Table, this clears the local cache for every Octane worker on the server.
+If Octane workers share a local cache, this clears it for all of them. Workers share a cache when using a shared Swoole
+Table, or APCu on Swoole or FrankenPHP. Otherwise, only the current worker's cache is cleared.
 
 ## Connection Management
 
@@ -393,7 +397,8 @@ Keys not matching these prefixes will still work but bypass local caching, going
 
 ### APCu Memory
 
-APCu shares memory across all PHP processes. Configure the memory limit in `php.ini`:
+On Swoole and FrankenPHP, the APCu memory limit covers all Octane workers on a server. On RoadRunner, it applies to each
+worker separately. Configure the limit in `php.ini`:
 
 ```ini
 ; Default is 32MB, increase for larger cache needs
