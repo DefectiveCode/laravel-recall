@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace DefectiveCode\Recall\Cache;
 
 use Swoole\Table;
-use DefectiveCode\Recall\Contracts\FencedLocalCache;
+use DefectiveCode\Recall\Contracts\RejectsStaleWrites;
 
-class SharedSwooleTableCache extends SwooleTableCache implements FencedLocalCache
+class SharedSwooleTableCache extends SwooleTableCache implements RejectsStaleWrites
 {
     protected int $trustedFrom = 0;
 
@@ -26,13 +26,13 @@ class SharedSwooleTableCache extends SwooleTableCache implements FencedLocalCach
 
     public function put(string $key, mixed $value, int $ttl = 0): bool
     {
-        return $this->putFenced($key, $value, $this->fence($key), $ttl);
+        return $this->putIfUnchanged($key, $value, $this->snapshot($key), $ttl);
     }
 
     /**
      * @return array{epoch: int, read_at: int}
      */
-    public function fence(string $key): array
+    public function snapshot(string $key): array
     {
         return [
             'epoch' => $this->epoch($this->hashKey($key)),
@@ -41,12 +41,12 @@ class SharedSwooleTableCache extends SwooleTableCache implements FencedLocalCach
     }
 
     /**
-     * @param  array{epoch: int, read_at: int}  $fence
+     * @param  array{epoch: int, read_at: int}  $snapshot
      */
-    public function putFenced(string $key, mixed $value, array $fence, int $ttl = 0): bool
+    public function putIfUnchanged(string $key, mixed $value, array $snapshot, int $ttl = 0): bool
     {
-        return $this->epoch($this->hashKey($key)) === $fence['epoch']
-            && $this->store($key, $value, $ttl, $fence);
+        return $this->epoch($this->hashKey($key)) === $snapshot['epoch']
+            && $this->store($key, $value, $ttl, $snapshot);
     }
 
     public function forget(string $key): bool

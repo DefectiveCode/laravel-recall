@@ -225,6 +225,9 @@ gradual rollout.
 The Laravel cache store to use for Redis operations. This should reference a Redis store configured in your
 `config/cache.php`.
 
+Recall uses the same connection settings as this store, including `REDIS_URL`, TLS and custom certificate options. Unix
+sockets are not supported.
+
 ## Cache Prefixes
 
 ```php

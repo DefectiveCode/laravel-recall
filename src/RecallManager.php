@@ -6,12 +6,14 @@ namespace DefectiveCode\Recall;
 
 use Swoole\Table;
 use Swoole\Http\Server;
+use Illuminate\Support\Str;
 use Illuminate\Cache\CacheManager;
 use Illuminate\Redis\RedisManager;
 use Laravel\Octane\Swoole\WorkerState;
 use DefectiveCode\Recall\Cache\LocalCache;
 use DefectiveCode\Recall\Cache\RecallStore;
 use Illuminate\Contracts\Config\Repository;
+use Illuminate\Support\ConfigurationUrlParser;
 use DefectiveCode\Recall\Cache\ArrayLocalCache;
 use DefectiveCode\Recall\Cache\SwooleTableCache;
 use DefectiveCode\Recall\Tracking\ClientTracker;
@@ -256,25 +258,35 @@ class RecallManager
     }
 
     /**
-     * @return array{host: string, port: int, password?: string|null, username?: string|null, database?: int, timeout?: float, scheme?: string}
+     * @return array{host: string, port: int, password: string|null, username: string|null, database: int, timeout: float, scheme: string, tls_options: array<string, mixed>}
      */
     protected function getRedisConnectionConfig(): array
     {
+        $config = $this->app->make(Repository::class);
+
         /** @var string $redisStoreName */
-        $redisStoreName = $this->app->make(Repository::class)->get('recall.redis_store') ?? 'redis';
+        $redisStoreName = $config->get('recall.redis_store') ?? 'redis';
         /** @var string $connectionName */
-        $connectionName = $this->app->make(Repository::class)->get("cache.stores.{$redisStoreName}.connection") ?? 'default';
-        /** @var array{host?: string, port?: int|string, password?: ?string, username?: ?string, database?: int|string, read_timeout?: float|int|string, timeout?: float|int|string, scheme?: string} $redisConfig */
-        $redisConfig = $this->app->make(Repository::class)->get("database.redis.{$connectionName}") ?? [];
+        $connectionName = $config->get("cache.stores.{$redisStoreName}.connection") ?? 'default';
+        /** @var array<string, mixed> $connection */
+        $connection = $config->get("database.redis.{$connectionName}") ?? [];
+        /** @var array{driver?: string, host?: string, port?: int|string, password?: int|string|null, username?: int|string|null, database?: int|string, read_timeout?: float|int|string|null, timeout?: float|int|string|null, scheme?: string, context?: array<string, mixed>, ssl?: array<string, mixed>} $redisConfig */
+        $redisConfig = (new ConfigurationUrlParser)->parseConfiguration($connection);
+
+        $host = $redisConfig['host'] ?? '127.0.0.1';
+        $context = $redisConfig['context'] ?? $redisConfig['ssl'] ?? [];
+        /** @var array<string, mixed> $tlsOptions */
+        $tlsOptions = $context['stream'] ?? $context['ssl'] ?? $context;
 
         return [
-            'host' => $redisConfig['host'] ?? '127.0.0.1',
+            'host' => Str::afterLast($host, '://'),
             'port' => (int) ($redisConfig['port'] ?? 6379),
-            'password' => $redisConfig['password'] ?? null,
-            'username' => $redisConfig['username'] ?? null,
+            'password' => isset($redisConfig['password']) ? (string) $redisConfig['password'] : null,
+            'username' => isset($redisConfig['username']) ? (string) $redisConfig['username'] : null,
             'database' => (int) ($redisConfig['database'] ?? 0),
-            'timeout' => (float) ($redisConfig['read_timeout'] ?? $redisConfig['timeout'] ?? 5.0),
-            'scheme' => $redisConfig['scheme'] ?? 'tcp',
+            'timeout' => (float) ($redisConfig['read_timeout'] ?? 0) ?: (float) ($redisConfig['timeout'] ?? 0) ?: 5.0,
+            'scheme' => $redisConfig['driver'] ?? $redisConfig['scheme'] ?? (parse_url($host, PHP_URL_SCHEME) ?: 'tcp'),
+            'tls_options' => $tlsOptions,
         ];
     }
 

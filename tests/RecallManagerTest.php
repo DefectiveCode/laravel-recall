@@ -6,7 +6,6 @@ namespace DefectiveCode\Recall\Tests;
 
 use Mockery;
 use Swoole\Table;
-use ReflectionClass;
 use ReflectionMethod;
 use RuntimeException;
 use ReflectionProperty;
@@ -19,6 +18,7 @@ use DefectiveCode\Recall\Cache\LocalCache;
 use Illuminate\Support\Facades\Exceptions;
 use DefectiveCode\Recall\Cache\RecallStore;
 use Illuminate\Redis\Connections\Connection;
+use PHPUnit\Framework\Attributes\DataProvider;
 use DefectiveCode\Recall\Cache\ArrayLocalCache;
 use DefectiveCode\Recall\Cache\SwooleTableCache;
 use DefectiveCode\Recall\Tracking\ClientTracker;
@@ -427,50 +427,41 @@ class RecallManagerTest extends TestCase
         config()->set('cache.stores.redis.prefix', 'store_');
     }
 
-    public function testItExtractsSchemeFromRedisConfig(): void
+    /**
+     * @param  array<string, mixed>  $connection
+     * @param  array<string, mixed>  $expected
+     */
+    #[DataProvider('redisConnections')]
+    public function testItConnectsTheWayLaravelDoes(array $connection, array $expected): void
     {
         $this->configureRedis();
-        config()->set('database.redis.default.scheme', 'tls');
+        config()->set('database.redis.default', [...['host' => 'localhost', 'port' => 6379], ...$connection]);
 
-        $manager = app()->make(RecallManager::class);
+        /** @var array<string, mixed> $config */
+        $config = (new ReflectionMethod(RecallManager::class, 'getRedisConnectionConfig'))->invoke(new RecallManager(app()));
 
-        $reflection = new ReflectionClass($manager);
-        $method = $reflection->getMethod('getRedisConnectionConfig');
-
-        /** @var array{scheme: string} $config */
-        $config = $method->invoke($manager);
-
-        $this->assertEquals('tls', $config['scheme']);
+        $this->assertSame($expected, array_intersect_key($config, $expected));
     }
 
-    public function testItDefaultsSchemeToTcp(): void
+    /**
+     * @return array<string, array{array<string, mixed>, array<string, mixed>}>
+     */
+    public static function redisConnections(): array
     {
-        $this->configureRedis();
+        $verifyOff = ['verify_peer' => false];
 
-        $manager = app()->make(RecallManager::class);
-
-        $reflection = new ReflectionClass($manager);
-        $method = $reflection->getMethod('getRedisConnectionConfig');
-
-        /** @var array{scheme: string} $config */
-        $config = $method->invoke($manager);
-
-        $this->assertEquals('tcp', $config['scheme']);
-    }
-
-    public function testItExtractsSslScheme(): void
-    {
-        $this->configureRedis();
-        config()->set('database.redis.default.scheme', 'ssl');
-
-        $manager = app()->make(RecallManager::class);
-
-        $reflection = new ReflectionClass($manager);
-        $method = $reflection->getMethod('getRedisConnectionConfig');
-
-        /** @var array{scheme: string} $config */
-        $config = $method->invoke($manager);
-
-        $this->assertEquals('ssl', $config['scheme']);
+        return [
+            'url' => [['url' => 'redis://cache.test:6380/2'], ['host' => 'cache.test', 'port' => 6380, 'database' => 2, 'scheme' => 'tcp']],
+            'url with tls and credentials' => [['url' => 'rediss://app:123@cache.test:6380'], ['host' => 'cache.test', 'password' => '123', 'username' => 'app', 'scheme' => 'tls']],
+            'empty url' => [['url' => null], ['host' => 'localhost', 'password' => null, 'username' => null, 'scheme' => 'tcp']],
+            'scheme in the host' => [['host' => 'tls://cache.test'], ['host' => 'cache.test', 'scheme' => 'tls']],
+            'zero read timeout' => [['read_timeout' => 0, 'timeout' => 2], ['timeout' => 2.0]],
+            'no timeouts' => [['read_timeout' => 0, 'timeout' => 0], ['timeout' => 5.0]],
+            'unlimited read timeout' => [['read_timeout' => -1], ['timeout' => -1.0]],
+            'stream context' => [['context' => ['stream' => $verifyOff]], ['tls_options' => $verifyOff]],
+            'ssl context' => [['context' => ['ssl' => $verifyOff]], ['tls_options' => $verifyOff]],
+            'flat context' => [['context' => $verifyOff], ['tls_options' => $verifyOff]],
+            'predis ssl options' => [['ssl' => $verifyOff], ['tls_options' => $verifyOff]],
+        ];
     }
 }

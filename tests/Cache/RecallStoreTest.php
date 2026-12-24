@@ -20,8 +20,8 @@ use Illuminate\Contracts\Cache\LockProvider;
 use DefectiveCode\Recall\Cache\ArrayLocalCache;
 use DefectiveCode\Recall\Tracking\ClientTracker;
 use DefectiveCode\Recall\Tracking\PendingRequest;
-use DefectiveCode\Recall\Contracts\FencedLocalCache;
 use Illuminate\Redis\Connections\PhpRedisConnection;
+use DefectiveCode\Recall\Contracts\RejectsStaleWrites;
 use DefectiveCode\Recall\Redis\InvalidationSubscriber;
 use Mockery\Adapter\Phpunit\MockeryPHPUnitIntegration;
 use DefectiveCode\Recall\Contracts\LocalCacheInterface;
@@ -489,17 +489,17 @@ class RecallStoreTest extends TestCase
         $store->put('other:1', 1, 60);
     }
 
-    public function testItTakesTheFenceBeforeReadingRedis(): void
+    public function testItTakesTheSnapshotBeforeReadingRedis(): void
     {
         $redisStore = $this->redisStoreWithPrefix();
 
-        $localCache = Mockery::mock(FencedLocalCache::class);
+        $localCache = Mockery::mock(RejectsStaleWrites::class);
         $localCache->shouldReceive('get')->with('p:a')->once()->andReturn(null);
-        $localCache->shouldReceive('fence')->with('p:a')->once()->andReturn(['epoch' => 7, 'read_at' => 1]);
-        $localCache->shouldReceive('putFenced')->with('p:a', 'v', ['epoch' => 7, 'read_at' => 1])->once()->andReturn(true);
+        $localCache->shouldReceive('snapshot')->with('p:a')->once()->andReturn(['epoch' => 7, 'read_at' => 1]);
+        $localCache->shouldReceive('putIfUnchanged')->with('p:a', 'v', ['epoch' => 7, 'read_at' => 1])->once()->andReturn(true);
         $localCache->shouldNotReceive('put');
         $redisStore->shouldReceive('get')->with('a')->once()->andReturnUsing(function () use ($localCache): string {
-            $localCache->shouldHaveReceived('fence');
+            $localCache->shouldHaveReceived('snapshot');
 
             return 'v';
         });

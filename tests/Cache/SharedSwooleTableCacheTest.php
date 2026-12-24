@@ -70,11 +70,11 @@ class SharedSwooleTableCacheTest extends TestCase
         $this->assertNull($cache->get('k'));
     }
 
-    public function testItStoresAFencedValue(): void
+    public function testItStoresAnUnchangedValue(): void
     {
         $cache = $this->cache();
 
-        $this->assertTrue($cache->putFenced('k', 'v', $cache->fence('k')));
+        $this->assertTrue($cache->putIfUnchanged('k', 'v', $cache->snapshot('k')));
         $this->assertSame('v', $cache->get('k'));
     }
 
@@ -83,11 +83,11 @@ class SharedSwooleTableCacheTest extends TestCase
         $workerA = $this->cache();
         $workerB = $this->cache();
 
-        $fence = $workerA->fence('k');
+        $snapshot = $workerA->snapshot('k');
         $workerB->forget('k');
         $workerB->put('k', 'fresh');
 
-        $this->assertFalse($workerA->putFenced('k', 'stale', $fence));
+        $this->assertFalse($workerA->putIfUnchanged('k', 'stale', $snapshot));
         $this->assertSame('fresh', $workerB->get('k'));
     }
 
@@ -95,24 +95,24 @@ class SharedSwooleTableCacheTest extends TestCase
     {
         $cache = $this->cache();
 
-        $fence = $cache->fence('k');
+        $snapshot = $cache->snapshot('k');
         $cache->put('k', 'stale');
         $this->epochs->incr((string) (crc32(md5('recall:k')) % $this->data->getSize()), 'epoch');
 
         $this->assertSame(1, $this->data->count());
         $this->assertNull($cache->get('k'));
-        $this->assertFalse($cache->putFenced('k', 'stale', $fence));
+        $this->assertFalse($cache->putIfUnchanged('k', 'stale', $snapshot));
     }
 
     public function testItIgnoresRowsReadBeforeTheWorkerStartedListening(): void
     {
         $oldWorker = $this->cache();
-        $fence = $oldWorker->fence('late');
+        $snapshot = $oldWorker->snapshot('late');
         $oldWorker->put('k', 'v1');
 
         $newWorker = $this->cache();
         $newWorker->ignoreEarlierRows();
-        $oldWorker->putFenced('late', 'v1', $fence);
+        $oldWorker->putIfUnchanged('late', 'v1', $snapshot);
 
         $this->assertNull($newWorker->get('k'));
         $this->assertNull($newWorker->get('late'));

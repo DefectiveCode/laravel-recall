@@ -17,8 +17,8 @@ use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Redis\Connections\Connection;
 use Predis\Command\Processor\ProcessorInterface;
 use Illuminate\Redis\Connections\PredisConnection;
-use DefectiveCode\Recall\Contracts\FencedLocalCache;
 use Illuminate\Redis\Connections\PhpRedisConnection;
+use DefectiveCode\Recall\Contracts\RejectsStaleWrites;
 use DefectiveCode\Recall\Contracts\LocalCacheInterface;
 
 class RecallStore implements LockProvider, Store
@@ -155,13 +155,13 @@ class RecallStore implements LockProvider, Store
         $redisKey = $this->getRedisKey($key);
         $tracker = $this->manager->getTracker();
 
-        $fence = $this->fence($redisKey);
+        $snapshot = $this->snapshot($redisKey);
         $pendingRequest = $tracker->registerPendingRequest($redisKey);
         $value = $this->redisStore->get($key);
         $isCurrent = $tracker->completePendingRequest($pendingRequest);
 
         if ($isCurrent && $value !== null) {
-            $this->putLocally($redisKey, $value, $fence);
+            $this->putLocally($redisKey, $value, $snapshot);
         }
 
         return $value;
@@ -170,22 +170,22 @@ class RecallStore implements LockProvider, Store
     /**
      * @return array{epoch: int, read_at: int}|null
      */
-    protected function fence(string $redisKey): ?array
+    protected function snapshot(string $redisKey): ?array
     {
         $localCache = $this->local();
 
-        return $localCache instanceof FencedLocalCache ? $localCache->fence($redisKey) : null;
+        return $localCache instanceof RejectsStaleWrites ? $localCache->snapshot($redisKey) : null;
     }
 
     /**
-     * @param  array{epoch: int, read_at: int}|null  $fence
+     * @param  array{epoch: int, read_at: int}|null  $snapshot
      */
-    protected function putLocally(string $redisKey, mixed $value, ?array $fence): bool
+    protected function putLocally(string $redisKey, mixed $value, ?array $snapshot): bool
     {
         $localCache = $this->local();
 
-        return $localCache instanceof FencedLocalCache && $fence !== null
-            ? $localCache->putFenced($redisKey, $value, $fence)
+        return $localCache instanceof RejectsStaleWrites && $snapshot !== null
+            ? $localCache->putIfUnchanged($redisKey, $value, $snapshot)
             : $localCache->put($redisKey, $value);
     }
 

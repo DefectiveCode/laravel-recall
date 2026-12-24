@@ -29,7 +29,7 @@ class InvalidationSubscriber
     protected bool $subscribed = false;
 
     /**
-     * @param  array{host: string, port: int, password?: string|null, username?: string|null, database?: int, timeout?: float, scheme?: string, tracking_prefixes: array<string>}  $config
+     * @param  array{host: string, port: int, password?: string|null, username?: string|null, database?: int, timeout?: float, scheme?: string, tls_options?: array<string, mixed>, tracking_prefixes: array<string>}  $config
      */
     public function __construct(
         protected array $config,
@@ -44,6 +44,7 @@ class InvalidationSubscriber
             $this->config['port'],
             $this->config['timeout'] ?? 5.0,
             $this->config['scheme'] ?? 'tcp',
+            $this->config['tls_options'] ?? [],
         );
 
         $socket->connect();
