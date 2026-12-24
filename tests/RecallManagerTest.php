@@ -385,6 +385,21 @@ class RecallManagerTest extends TestCase
         $this->assertNotInstanceOf(SharedSwooleTableCache::class, app()->make(RecallManager::class)->getLocalCache());
     }
 
+    public function testItClearsApcuWhenAWorkerStarts(): void
+    {
+        config()->set('recall.local_cache.driver', 'apcu');
+        $subscriber = Mockery::mock(InvalidationSubscriber::class, ['close' => null, 'connect' => null, 'subscribe' => null]);
+
+        $previous = new RecallManager(app());
+        $previous->getLocalCache()->put('k', 'v1');
+
+        $manager = new RecallManager(app());
+        $this->useSubscriber($manager, $subscriber);
+
+        $this->assertTrue($manager->warm());
+        $this->assertNull($manager->getLocalCache()->get('k'));
+    }
+
     public function testItIgnoresSharedRowsFromBeforeAWorkerSubscribed(): void
     {
         $this->configureShared(['recall' => $this->table(), 'recall_epochs' => $this->table()]);
