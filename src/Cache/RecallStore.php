@@ -249,7 +249,7 @@ class RecallStore implements LockProvider, Store
             return false;
         }
 
-        return ! $this->manager->isQueueMode() || $this->manager->processQueueInvalidations();
+        return ! $this->manager->isQueueMode() || $this->manager->tryProcessInvalidations();
     }
 
     protected function matchesCachePrefix(string $key): bool

@@ -284,14 +284,69 @@ class RecallManagerTest extends TestCase
 
         $manager = $this->queueManager($subscriber);
 
-        $this->assertFalse($manager->processQueueInvalidations());
+        $this->assertFalse($manager->tryProcessInvalidations());
         $this->assertFalse($manager->isActive());
 
         $manager->activateForQueue();
         $this->useSubscriber($manager, $subscriber);
 
-        $this->assertFalse($manager->processQueueInvalidations());
+        $this->assertFalse($manager->tryProcessInvalidations());
         $exceptions->assertReportedCount(1);
+    }
+
+    public function testItDrainsInvalidationsWithoutReconnecting(): void
+    {
+        $subscriber = Mockery::mock(InvalidationSubscriber::class, ['close' => null, 'isConnected' => true]);
+        $subscriber->shouldReceive('readInvalidations')->once()->andReturn(['k']);
+        $subscriber->shouldNotReceive('connect');
+
+        $manager = $this->queueManager($subscriber);
+        $manager->getLocalCache()->put('k', 'v');
+        $manager->drainInvalidations();
+
+        $this->assertNull($manager->getLocalCache()->get('k'));
+        $this->assertTrue($manager->isActive());
+    }
+
+    public function testItStopsReadingLocallyWhenTheConnectionIsLost(): void
+    {
+        $subscriber = Mockery::mock(InvalidationSubscriber::class, ['close' => null, 'isConnected' => false]);
+        $subscriber->shouldNotReceive('connect');
+
+        $manager = $this->queueManager($subscriber);
+        $manager->drainInvalidations();
+
+        $this->assertFalse($manager->isActive());
+    }
+
+    public function testItResumesLocalCachingAfterAWorkerStartsDuringAnOutage(): void
+    {
+        $exceptions = Exceptions::fake();
+        $this->configurePredis('');
+        config()->set('recall.local_cache.driver', 'swoole');
+        $this->requireSwoole();
+
+        $down = Mockery::mock(InvalidationSubscriber::class, ['close' => null]);
+        $down->shouldReceive('connect')->andThrow(new ConnectionException('down'));
+        $up = Mockery::mock(InvalidationSubscriber::class, ['close' => null, 'connect' => null, 'subscribe' => null, 'isConnected' => true, 'readInvalidations' => []]);
+
+        $manager = new RecallManager(app());
+        $this->useSubscriber($manager, $down);
+        $this->assertFalse($manager->warm());
+        $this->assertFalse($manager->isActive());
+
+        $this->useSubscriber($manager, $down);
+        $this->assertFalse($manager->tryProcessInvalidations());
+        $exceptions->assertReportedCount(1);
+
+        $this->useSubscriber($manager, $up);
+        $this->assertTrue($manager->tryProcessInvalidations());
+        $this->assertTrue($manager->isActive());
+
+        $this->useSubscriber($manager, $down);
+        (new ReflectionProperty(RecallManager::class, 'trackingEnabled'))->setValue($manager, false);
+        $this->assertFalse($manager->tryProcessInvalidations());
+        $exceptions->assertReportedCount(2);
     }
 
     protected function queueManager(?InvalidationSubscriber $subscriber = null): RecallManager

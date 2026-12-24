@@ -22,7 +22,7 @@ class ProcessQueueInvalidationsTest extends TestCase
         $manager = Mockery::mock(RecallManager::class);
         $manager->shouldReceive('activateForQueue')->once()->ordered();
         $manager->shouldReceive('isQueueMode')->once()->ordered()->andReturn(true);
-        $manager->shouldReceive('processQueueInvalidations')->once()->ordered();
+        $manager->shouldReceive('tryProcessInvalidations')->once()->ordered();
 
         (new ProcessQueueInvalidations($manager))->handle(new Looping('redis', 'default'));
     }
@@ -32,7 +32,7 @@ class ProcessQueueInvalidationsTest extends TestCase
         $manager = Mockery::mock(RecallManager::class);
         $manager->shouldNotReceive('activateForQueue');
         $manager->shouldReceive('isQueueMode')->andReturn(true);
-        $manager->shouldReceive('processQueueInvalidations')->once();
+        $manager->shouldReceive('tryProcessInvalidations')->once();
 
         (new ProcessQueueInvalidations($manager))->handle(new JobProcessing('redis', Mockery::mock(Job::class)));
     }
@@ -41,7 +41,7 @@ class ProcessQueueInvalidationsTest extends TestCase
     {
         $manager = Mockery::mock(RecallManager::class);
         $manager->shouldReceive('isQueueMode')->andReturn(false);
-        $manager->shouldNotReceive('processQueueInvalidations');
+        $manager->shouldNotReceive('tryProcessInvalidations');
 
         (new ProcessQueueInvalidations($manager))->handle(new JobProcessing('sync', Mockery::mock(Job::class)));
     }

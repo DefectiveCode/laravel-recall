@@ -21,7 +21,7 @@ class ProcessQueueInvalidations
         }
 
         if ($this->manager->isQueueMode()) {
-            $this->manager->processQueueInvalidations();
+            $this->manager->tryProcessInvalidations();
         }
     }
 }

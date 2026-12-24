@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DefectiveCode\Recall;
 
+use Closure;
 use Swoole\Table;
 use Swoole\Http\Server;
 use Illuminate\Support\Str;
@@ -223,10 +224,37 @@ class RecallManager
         $this->getTracker()->processInvalidations();
     }
 
-    public function processQueueInvalidations(): bool
+    public function warm(): bool
     {
-        return rescue(function (): bool {
-            $this->processInvalidations();
+        return $this->rescueOutage(function (): void {
+            $this->activate();
+            $this->enableTracking();
+        });
+    }
+
+    public function drainInvalidations(): void
+    {
+        if (! $this->isConnected()) {
+            $this->deactivate();
+
+            return;
+        }
+
+        $this->getTracker()->processInvalidations();
+    }
+
+    public function tryProcessInvalidations(): bool
+    {
+        return $this->rescueOutage($this->processInvalidations(...));
+    }
+
+    /**
+     * @param  Closure(): void  $callback
+     */
+    protected function rescueOutage(Closure $callback): bool
+    {
+        return rescue(function () use ($callback): bool {
+            $callback();
             $this->outageReported = false;
 
             return true;
