@@ -103,6 +103,62 @@ Cache::store('recall')->forget('key');
 This pattern is especially powerful in Laravel Octane environments where workers persist between requests, allowing the
 local cache to build up and serve many requests from memory.
 
+### Reading a Value
+
+```text
+        Cache::store('recall')->get('users:1')
+                          │
+                          v
+              ┌───────────────────────┐
+              │ In the local cache?   │
+              └───┬───────────────┬───┘
+                 Yes              No
+                  │               │
+                  │               v
+                  │      ┌─────────────────┐
+                  │      │ Read from Redis │
+                  │      └────────┬────────┘
+                  │               │
+                  │               v
+                  │      ┌─────────────────┐
+                  │      │ Save local copy │
+                  │      └────────┬────────┘
+                  v               v
+              ┌───────────────────────┐
+              │   Return the value    │
+              └───────────────────────┘
+```
+
+### When a Value Changes
+
+Each worker keeps a separate connection open so Redis can tell it when a key changes. In this example, Worker 1 updates a
+value that Worker 2 has cached:
+
+```text
+Worker 1                  Redis                  Worker 2
+    │                       │                       │
+    │                       │ get users:1           │
+    │                       │<──────────────────────│
+    │                       │                       │
+    │                       │ value                 │
+    │                       │──────────────────────>│ saves a local copy
+    │                       │                       │
+    │ put users:1           │                       │
+    │──────────────────────>│                       │
+    │                       │                       │
+    │                       │ users:1 changed       │
+    │                       │──────────────────────>│ removes its copy
+    │                       │                       │
+    │                       │ get users:1           │
+    │                       │<──────────────────────│
+    │                       │                       │
+    │                       │ new value             │
+    │                       │──────────────────────>│ saves a new copy
+```
+
+Octane workers check for these messages at the start of each request or task. Queue workers check before each job and
+before each local read.
+
 ## Octane Integration
 
 Recall automatically integrates with Laravel Octane when available:
@@ -419,7 +475,30 @@ Use `cache_prefixes` to control which keys are cached locally. This is valuable 
 ],
 ```
 
-Keys not matching these prefixes will still work but bypass local caching, going directly to Redis.
+Keys not matching these prefixes will still work but bypass local caching, going directly to Redis. For example, with
+`'cache_prefixes' => ['users:']`:
+
+```text
+   get('users:1')              get('reports:1')
+          │                            │
+          v                            v
+┌───────────────────┐        ┌───────────────────┐
+│ Matches users:    │        │ No prefix matches │
+└─────────┬─────────┘        └─────────┬─────────┘
+          │                            │
+          v                            │
+┌───────────────────┐                  │
+│ Local cache       │                  │
+└─────────┬─────────┘                  │
+          │ if not cached              │ every time
+          v                            v
+┌────────────────────────────────────────────────┐
+│                     Redis                      │
+└────────────────────────────────────────────────┘
+```
+
+Redis also only sends change messages for keys that match a prefix, so changes to `reports:1` do not create any extra
+work for your workers.
 
 ## Memory Considerations
 
