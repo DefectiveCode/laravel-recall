@@ -123,6 +123,34 @@ Recall only caches values locally in processes that stay running and can listen 
 | Queue workers (`queue:work`, Horizon)                   | PHP memory, one per worker   |
 | Artisan commands, the scheduler and `queue:work --once` | None, Redis is used directly |
 
+Some workers share one local cache, while others each keep their own:
+
+```text
+Shared cache                        Private caches
+
+┌──────────┐ ┌──────────┐           ┌──────────┐ ┌──────────┐
+│ Worker 1 │ │ Worker 2 │           │ Worker 1 │ │ Worker 2 │
+└────┬─────┘ └────┬─────┘           └────┬─────┘ └────┬─────┘
+     └─────┬──────┘                 ┌────┴─────┐ ┌────┴─────┐
+   ┌───────┴───────┐                │  Cache 1 │ │  Cache 2 │
+   │  Local cache  │                └────┬─────┘ └────┬─────┘
+   └───────┬───────┘                     └─────┬──────┘
+   ┌───────┴───────┐                   ┌───────┴───────┐
+   │     Redis     │                   │     Redis     │
+   └───────────────┘                   └───────────────┘
+```
+
+With a shared cache, a value read by one worker is ready for the others. With private caches, each worker reads the value
+from Redis once for itself. In both cases, Redis tells every worker when a key changes, and the old copy is removed.
+
+| Setup                                   | Local cache        |
+| --------------------------------------- | ------------------ |
+| APCu on Swoole or FrankenPHP            | Shared             |
+| Swoole Table with `RECALL_SHARED_TABLE` | Shared             |
+| Swoole Table (default)                  | Private per worker |
+| APCu on RoadRunner                      | Private per worker |
+| Queue workers                           | Private per worker |
+
 To use local caching in your own long-running process, see
 [Manual Invalidation Processing](#manual-invalidation-processing).
 
