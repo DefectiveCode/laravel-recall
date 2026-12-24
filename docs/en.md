@@ -94,70 +94,30 @@ Cache::store('recall')->forget('key');
 
 ## How It Works
 
-1. **First Read**: Value is fetched from Redis and stored in local APCu/Swoole Table cache
-2. **Subsequent Reads**: Value is served directly from local memory (sub-millisecond)
-3. **Write Anywhere**: When any client modifies the key in Redis, Redis sends an invalidation message
-4. **Automatic Invalidation**: Recall receives the message and removes the key from local cache
-5. **Next Read**: Fresh value is fetched from Redis and cached locally again
-
-This pattern is especially powerful in Laravel Octane environments where workers persist between requests, allowing the
-local cache to build up and serve many requests from memory.
-
-### Reading a Value
+This example uses `'cache_prefixes' => ['users:']`, so only keys starting with `users:` are cached locally:
 
 ```text
-        Cache::store('recall')->get('users:1')
-                          │
-                          v
-              ┌───────────────────────┐
-              │ In the local cache?   │
-              └───┬───────────────┬───┘
-                 Yes              No
-                  │               │
-                  │               v
-                  │      ┌─────────────────┐
-                  │      │ Read from Redis │
-                  │      └────────┬────────┘
-                  │               │
-                  │               v
-                  │      ┌─────────────────┐
-                  │      │ Save local copy │
-                  │      └────────┬────────┘
-                  v               v
-              ┌───────────────────────┐
-              │   Return the value    │
-              └───────────────────────┘
+┌────────┐                       ┌─────────┐                       ┌─────────┐
+│        │ 1. get users:1        │         │ 2. first read only    │         │
+│        │──────────────────────>│         │──────────────────────>│         │
+│        │                       │  Local  │                       │         │
+│ Worker │                       │  cache  │ 3. users:1 changed    │  Redis  │
+│        │                       │         │<──────────────────────│         │
+│        │                       └─────────┘                       │         │
+│        │ 4. get reports:1 (prefix does not match)                │         │
+│        │────────────────────────────────────────────────────────>│         │
+└────────┘                                                         └─────────┘
 ```
 
-### When a Value Changes
+1. **Read**: Recall looks for the value in the local cache first. If it is there, Redis is not contacted.
+2. **First Read**: If there is no local copy, the value is read from Redis and saved locally for next time.
+3. **Change**: When any application changes the key, Redis tells every worker that caches locally. The local copy is
+   removed, and the next read gets the new value from Redis.
+4. **Other Keys**: Keys that do not match a prefix always go directly to Redis. If `cache_prefixes` is empty, every key is
+   cached locally.
 
-Each worker keeps a separate connection open so Redis can tell it when a key changes. In this example, Worker 1 updates a
-value that Worker 2 has cached:
-
-```text
-Worker 1                  Redis                  Worker 2
-    │                       │                       │
-    │                       │ get users:1           │
-    │                       │<──────────────────────│
-    │                       │                       │
-    │                       │ value                 │
-    │                       │──────────────────────>│ saves a local copy
-    │                       │                       │
-    │ put users:1           │                       │
-    │──────────────────────>│                       │
-    │                       │                       │
-    │                       │ users:1 changed       │
-    │                       │──────────────────────>│ removes its copy
-    │                       │                       │
-    │                       │ get users:1           │
-    │                       │<──────────────────────│
-    │                       │                       │
-    │                       │ new value             │
-    │                       │──────────────────────>│ saves a new copy
-```
-
-Octane workers check for these messages at the start of each request or task. Queue workers check before each job and
-before each local read.
+Octane workers check for changes at the start of each request or task. Queue workers check before each job and before
+each local read.
 
 ## Octane Integration
 
@@ -178,34 +138,6 @@ Recall only caches values locally in processes that stay running and can listen 
 | Octane workers                                          | APCu or Swoole Table         |
 | Queue workers (`queue:work`, Horizon)                   | PHP memory, one per worker   |
 | Artisan commands, the scheduler and `queue:work --once` | None, Redis is used directly |
-
-Some workers share one local cache, while others each keep their own:
-
-```text
-Shared cache                        Private caches
-
-┌──────────┐ ┌──────────┐           ┌──────────┐ ┌──────────┐
-│ Worker 1 │ │ Worker 2 │           │ Worker 1 │ │ Worker 2 │
-└────┬─────┘ └────┬─────┘           └────┬─────┘ └────┬─────┘
-     └─────┬──────┘                 ┌────┴─────┐ ┌────┴─────┐
-   ┌───────┴───────┐                │  Cache 1 │ │  Cache 2 │
-   │  Local cache  │                └────┬─────┘ └────┬─────┘
-   └───────┬───────┘                     └─────┬──────┘
-   ┌───────┴───────┐                   ┌───────┴───────┐
-   │     Redis     │                   │     Redis     │
-   └───────────────┘                   └───────────────┘
-```
-
-With a shared cache, a value read by one worker is ready for the others. With private caches, each worker reads the value
-from Redis once for itself. In both cases, Redis tells every worker when a key changes, and the old copy is removed.
-
-| Setup                                   | Local cache        |
-| --------------------------------------- | ------------------ |
-| APCu on Swoole or FrankenPHP            | Shared             |
-| Swoole Table with `RECALL_SHARED_TABLE` | Shared             |
-| Swoole Table (default)                  | Private per worker |
-| APCu on RoadRunner                      | Private per worker |
-| Queue workers                           | Private per worker |
 
 To use local caching in your own long-running process, see
 [Manual Invalidation Processing](#manual-invalidation-processing).
@@ -475,30 +407,8 @@ Use `cache_prefixes` to control which keys are cached locally. This is valuable 
 ],
 ```
 
-Keys not matching these prefixes will still work but bypass local caching, going directly to Redis. For example, with
-`'cache_prefixes' => ['users:']`:
-
-```text
-   get('users:1')              get('reports:1')
-          │                            │
-          v                            v
-┌───────────────────┐        ┌───────────────────┐
-│ Matches users:    │        │ No prefix matches │
-└─────────┬─────────┘        └─────────┬─────────┘
-          │                            │
-          v                            │
-┌───────────────────┐                  │
-│ Local cache       │                  │
-└─────────┬─────────┘                  │
-          │ if not cached              │ every time
-          v                            v
-┌────────────────────────────────────────────────┐
-│                     Redis                      │
-└────────────────────────────────────────────────┘
-```
-
-Redis also only sends change messages for keys that match a prefix, so changes to `reports:1` do not create any extra
-work for your workers.
+Keys not matching these prefixes will still work but bypass local caching, going directly to Redis. Redis also only sends
+change messages for keys that match a prefix.
 
 ## Memory Considerations
 
