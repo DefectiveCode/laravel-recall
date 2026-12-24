@@ -176,6 +176,38 @@ class RecallServiceProviderTest extends TestCase
         $this->assertCount(3, $tables);
     }
 
+    public function testItPointsTheRateLimiterAtTheWrappedRedisStoreWhenRecallIsTheDefault(): void
+    {
+        config()->set('cache.stores.fast', ['driver' => 'recall']);
+        config()->set('cache.default', 'fast');
+        config()->set('recall.redis_store', 'backing');
+
+        (new RecallServiceProvider(app()))->register();
+
+        $this->assertSame('backing', config('cache.limiter'));
+    }
+
+    public function testItLeavesAnExplicitRateLimiterStoreAlone(): void
+    {
+        config()->set('cache.stores.fast', ['driver' => 'recall']);
+        config()->set('cache.default', 'fast');
+        config()->set('cache.limiter', 'fast');
+
+        (new RecallServiceProvider(app()))->register();
+
+        $this->assertSame('fast', config('cache.limiter'));
+    }
+
+    public function testItLeavesTheRateLimiterStoreUnsetWhenRecallIsNotTheDefault(): void
+    {
+        config()->set('cache.stores.recall', ['driver' => 'recall']);
+        config()->set('cache.default', 'redis');
+
+        (new RecallServiceProvider(app()))->register();
+
+        $this->assertNull(config('cache.limiter'));
+    }
+
     /**
      * @param  array<string, mixed>  $localCache
      */

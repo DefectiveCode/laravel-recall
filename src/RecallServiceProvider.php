@@ -40,6 +40,7 @@ class RecallServiceProvider extends ServiceProvider
 
         $this->app->alias(RecallManager::class, 'recall');
 
+        $this->registerRateLimiterStore();
         $this->registerOctaneTables();
     }
 
@@ -84,6 +85,20 @@ class RecallServiceProvider extends ServiceProvider
             ],
             self::EPOCH_TABLE.':'.((int) $tableSize * 2) => ['epoch' => 'int'],
         ]);
+    }
+
+    protected function registerRateLimiterStore(): void
+    {
+        $config = $this->app->make(ConfigRepository::class);
+
+        /** @var string|null $default */
+        $default = $config->get('cache.default');
+
+        if ($config->get('cache.limiter') !== null || $config->get("cache.stores.{$default}.driver") !== 'recall') {
+            return;
+        }
+
+        $config->set('cache.limiter', $config->get('recall.redis_store') ?? 'redis');
     }
 
     protected function registerCacheDriver(): void
