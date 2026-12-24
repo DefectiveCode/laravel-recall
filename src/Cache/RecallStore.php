@@ -51,36 +51,11 @@ class RecallStore implements LockProvider, Store
 
     public function get($key): mixed
     {
-        if (! $this->shouldCacheLocally($key)) {
+        if (! $this->canReadLocally($key)) {
             return $this->redisStore->get($key);
         }
 
-        if ($this->manager->isQueueMode() && ! $this->manager->processQueueInvalidations()) {
-            return $this->redisStore->get($key);
-        }
-
-        $redisKey = $this->getRedisKey($key);
-        $localCache = $this->local();
-        $localValue = $localCache->get($redisKey);
-
-        if ($localValue !== null) {
-            return $localValue;
-        }
-
-        $fence = $localCache instanceof FencedLocalCache ? $localCache->fence($redisKey) : null;
-
-        $pendingRequest = $this->manager->getTracker()->registerPendingRequest($redisKey);
-        $value = $this->redisStore->get($key);
-
-        if ($this->manager->getTracker()->completePendingRequest($pendingRequest) && $value !== null) {
-            if ($fence !== null) {
-                $localCache->putFenced($redisKey, $value, $fence);
-            } else {
-                $localCache->put($redisKey, $value);
-            }
-        }
-
-        return $value;
+        return $this->local()->get($this->getRedisKey($key)) ?? $this->fetchAndCache($key);
     }
 
     /**
@@ -89,13 +64,7 @@ class RecallStore implements LockProvider, Store
      */
     public function many(array $keys): array
     {
-        $results = [];
-
-        foreach ($keys as $key) {
-            $results[$key] = $this->get($key);
-        }
-
-        return $results;
+        return array_combine($keys, array_map($this->get(...), $keys));
     }
 
     /**
@@ -104,12 +73,12 @@ class RecallStore implements LockProvider, Store
      */
     public function add($key, mixed $value, $seconds): bool
     {
-        return $this->thenForget(fn (): bool => $this->redisStore->add($key, $value, $seconds), [$key]);
+        return $this->writeThenForget([$key], fn (): bool => $this->redisStore->add($key, $value, $seconds));
     }
 
     public function put($key, $value, $seconds): bool
     {
-        return $this->thenForget(fn (): bool => $this->redisStore->put($key, $value, $seconds), [$key]);
+        return $this->writeThenForget([$key], fn (): bool => $this->redisStore->put($key, $value, $seconds));
     }
 
     /**
@@ -117,22 +86,22 @@ class RecallStore implements LockProvider, Store
      */
     public function putMany(array $values, $seconds): bool
     {
-        return $this->thenForget(fn (): bool => $this->redisStore->putMany($values, $seconds), array_keys($values));
+        return $this->writeThenForget(array_keys($values), fn (): bool => $this->redisStore->putMany($values, $seconds));
     }
 
     public function increment($key, $value = 1): int|bool
     {
-        return $this->thenForget(fn () => $this->redisStore->increment($key, $value), [$key]);
+        return $this->writeThenForget([$key], fn () => $this->redisStore->increment($key, $value));
     }
 
     public function decrement($key, $value = 1): int|bool
     {
-        return $this->thenForget(fn () => $this->redisStore->decrement($key, $value), [$key]);
+        return $this->writeThenForget([$key], fn () => $this->redisStore->decrement($key, $value));
     }
 
     public function forever($key, $value): bool
     {
-        return $this->thenForget(fn (): bool => $this->redisStore->forever($key, $value), [$key]);
+        return $this->writeThenForget([$key], fn (): bool => $this->redisStore->forever($key, $value));
     }
 
     /**
@@ -141,15 +110,15 @@ class RecallStore implements LockProvider, Store
      */
     public function touch($key, $seconds): bool
     {
-        return $this->thenForget(fn (): bool => (bool) $this->redisStore->connection()->expire(
-            $this->redisStore->getPrefix().$key,
-            (int) max(1, $seconds),
-        ), [$key]);
+        $storeKey = $this->redisStore->getPrefix().$key;
+        $ttl = (int) max(1, $seconds);
+
+        return $this->writeThenForget([$key], fn (): bool => (bool) $this->redisStore->connection()->expire($storeKey, $ttl));
     }
 
     public function forget($key): bool
     {
-        return $this->thenForget(fn (): bool => $this->redisStore->forget($key), [$key]);
+        return $this->writeThenForget([$key], fn (): bool => $this->redisStore->forget($key));
     }
 
     public function flush(): bool
@@ -157,16 +126,18 @@ class RecallStore implements LockProvider, Store
         try {
             return $this->redisStore->flush();
         } finally {
-            if ($this->enabled && $this->manager->isActive()) {
-                $this->local()->flush();
-                $this->manager->getTracker()->clearPendingRequests();
-            }
+            $this->flushLocally();
         }
     }
 
     public function getPrefix(): string
     {
         return $this->redisStore->getPrefix();
+    }
+
+    public function getFullPrefix(Connection $connection): string
+    {
+        return $this->getConnectionPrefix($connection).$this->redisStore->getPrefix();
     }
 
     public function lock($name, $seconds = 0, $owner = null): Lock
@@ -179,22 +150,82 @@ class RecallStore implements LockProvider, Store
         return $this->redisStore->restoreLock($name, $owner);
     }
 
+    protected function fetchAndCache(string $key): mixed
+    {
+        $redisKey = $this->getRedisKey($key);
+        $tracker = $this->manager->getTracker();
+
+        $fence = $this->fence($redisKey);
+        $pendingRequest = $tracker->registerPendingRequest($redisKey);
+        $value = $this->redisStore->get($key);
+        $isCurrent = $tracker->completePendingRequest($pendingRequest);
+
+        if ($isCurrent && $value !== null) {
+            $this->putLocally($redisKey, $value, $fence);
+        }
+
+        return $value;
+    }
+
+    /**
+     * @return array{epoch: int, read_at: int}|null
+     */
+    protected function fence(string $redisKey): ?array
+    {
+        $localCache = $this->local();
+
+        return $localCache instanceof FencedLocalCache ? $localCache->fence($redisKey) : null;
+    }
+
+    /**
+     * @param  array{epoch: int, read_at: int}|null  $fence
+     */
+    protected function putLocally(string $redisKey, mixed $value, ?array $fence): bool
+    {
+        $localCache = $this->local();
+
+        return $localCache instanceof FencedLocalCache && $fence !== null
+            ? $localCache->putFenced($redisKey, $value, $fence)
+            : $localCache->put($redisKey, $value);
+    }
+
     /**
      * @template TResult
      *
-     * @param  Closure(): TResult  $write
      * @param  array<int|string>  $keys
+     * @param  Closure(): TResult  $write
      * @return TResult
      */
-    protected function thenForget(Closure $write, array $keys): mixed
+    protected function writeThenForget(array $keys, Closure $write): mixed
     {
         try {
             return $write();
         } finally {
-            foreach (array_filter(array_map(strval(...), $keys), $this->shouldCacheLocally(...)) as $key) {
-                $this->local()->forget($this->getRedisKey($key));
-            }
+            $this->forgetLocally($keys);
         }
+    }
+
+    /**
+     * @param  array<int|string>  $keys
+     */
+    protected function forgetLocally(array $keys): void
+    {
+        collect($keys)
+            ->map(fn (int|string $key): string => (string) $key)
+            ->filter(fn (string $key): bool => $this->shouldCacheLocally($key))
+            ->each(function (string $key): void {
+                $this->local()->forget($this->getRedisKey($key));
+            });
+    }
+
+    protected function flushLocally(): void
+    {
+        if (! $this->isActive()) {
+            return;
+        }
+
+        $this->local()->flush();
+        $this->manager->getTracker()->clearPendingRequests();
     }
 
     protected function local(): LocalCacheInterface
@@ -202,23 +233,29 @@ class RecallStore implements LockProvider, Store
         return $this->localCache instanceof Closure ? ($this->localCache)() : $this->localCache;
     }
 
+    protected function isActive(): bool
+    {
+        return $this->enabled && $this->manager->isActive();
+    }
+
     protected function shouldCacheLocally(string $key): bool
     {
-        if (! $this->enabled || ! $this->manager->isActive()) {
+        return $this->isActive() && $this->matchesCachePrefix($key);
+    }
+
+    protected function canReadLocally(string $key): bool
+    {
+        if (! $this->shouldCacheLocally($key)) {
             return false;
         }
 
-        if (empty($this->cachePrefixes)) {
-            return true;
-        }
+        return ! $this->manager->isQueueMode() || $this->manager->processQueueInvalidations();
+    }
 
-        foreach ($this->cachePrefixes as $prefix) {
-            if (str_starts_with($key, $prefix)) {
-                return true;
-            }
-        }
-
-        return false;
+    protected function matchesCachePrefix(string $key): bool
+    {
+        return $this->cachePrefixes === []
+            || array_any($this->cachePrefixes, fn (string $prefix): bool => str_starts_with($key, $prefix));
     }
 
     protected function getRedisKey(string $key): string
@@ -226,21 +263,27 @@ class RecallStore implements LockProvider, Store
         return $this->getFullPrefix($this->redisStore->connection()).$key;
     }
 
-    public function getFullPrefix(Connection $connection): string
-    {
-        return $this->getConnectionPrefix($connection).$this->redisStore->getPrefix();
-    }
-
     protected function getConnectionPrefix(Connection $connection): string
     {
-        /** @var string $prefix */
-        $prefix = match (true) {
-            $connection instanceof PhpRedisConnection && (($client = $connection->client()) instanceof Redis || $client instanceof RedisCluster) => $client->getOption(Redis::OPT_PREFIX) ?: '',
+        return match (true) {
+            $connection instanceof PhpRedisConnection => $this->getPhpRedisPrefix($connection),
             $connection instanceof PredisConnection => $this->getPredisPrefix($connection),
             default => '',
         };
+    }
 
-        return $prefix;
+    protected function getPhpRedisPrefix(PhpRedisConnection $connection): string
+    {
+        $client = $connection->client();
+
+        if (! $client instanceof Redis && ! $client instanceof RedisCluster) {
+            return '';
+        }
+
+        /** @var string|false|null $prefix */
+        $prefix = $client->getOption(Redis::OPT_PREFIX);
+
+        return $prefix ?: '';
     }
 
     protected function getPredisPrefix(PredisConnection $connection): string

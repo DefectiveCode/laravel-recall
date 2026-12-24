@@ -573,6 +573,20 @@ class RecallStoreTest extends TestCase
         $this->assertNull((new RecallStore($redisStore, $localCache, $manager))->get('missing'));
     }
 
+    public function testItForgetsEveryKeyWhenOneIsNotCachedLocally(): void
+    {
+        $redisStore = $this->redisStoreWithPrefix();
+        $redisStore->shouldReceive('putMany')->once()->andReturn(true);
+
+        $localCache = Mockery::mock(LocalCacheInterface::class);
+        $localCache->shouldReceive('forget')->with('p:a')->once()->andReturn(false);
+        $localCache->shouldReceive('forget')->with('p:b')->once()->andReturn(true);
+
+        $store = new RecallStore($redisStore, $localCache, $this->activeManager());
+
+        $this->assertTrue($store->putMany(['a' => 1, 'b' => 2], 60));
+    }
+
     public function testItAcceptsIntegerKeysOnWrite(): void
     {
         $redisStore = $this->redisStoreWithPrefix();
