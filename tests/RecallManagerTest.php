@@ -294,6 +294,31 @@ class RecallManagerTest extends TestCase
         $exceptions->assertReportedCount(1);
     }
 
+    public function testItDrainsInvalidationsWithoutReconnecting(): void
+    {
+        $subscriber = Mockery::mock(InvalidationSubscriber::class, ['close' => null, 'isConnected' => true]);
+        $subscriber->shouldReceive('readInvalidations')->once()->andReturn(['k']);
+        $subscriber->shouldNotReceive('connect');
+
+        $manager = $this->queueManager($subscriber);
+        $manager->getLocalCache()->put('k', 'v');
+        $manager->drainInvalidations();
+
+        $this->assertNull($manager->getLocalCache()->get('k'));
+        $this->assertTrue($manager->isActive());
+    }
+
+    public function testItStopsReadingLocallyWhenTheConnectionIsLost(): void
+    {
+        $subscriber = Mockery::mock(InvalidationSubscriber::class, ['close' => null, 'isConnected' => false]);
+        $subscriber->shouldNotReceive('connect');
+
+        $manager = $this->queueManager($subscriber);
+        $manager->drainInvalidations();
+
+        $this->assertFalse($manager->isActive());
+    }
+
     public function testItResumesLocalCachingAfterAWorkerStartsDuringAnOutage(): void
     {
         $exceptions = Exceptions::fake();

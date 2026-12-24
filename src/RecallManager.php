@@ -232,6 +232,17 @@ class RecallManager
         });
     }
 
+    public function drainInvalidations(): void
+    {
+        if (! $this->isConnected()) {
+            $this->deactivate();
+
+            return;
+        }
+
+        $this->getTracker()->processInvalidations();
+    }
+
     public function tryProcessInvalidations(): bool
     {
         return $this->rescueOutage($this->processInvalidations(...));

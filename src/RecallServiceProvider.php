@@ -18,6 +18,7 @@ use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Contracts\Foundation\Application;
 use DefectiveCode\Recall\Listeners\WarmConnections;
 use DefectiveCode\Recall\Listeners\CloseConnections;
+use DefectiveCode\Recall\Listeners\DrainInvalidations;
 use DefectiveCode\Recall\Listeners\ProcessInvalidations;
 use DefectiveCode\Recall\Listeners\ProcessQueueInvalidations;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
@@ -113,12 +114,14 @@ class RecallServiceProvider extends ServiceProvider
             $events->listen(WorkerStarting::class, WarmConnections::class);
         }
 
-        $events->listen(RequestReceived::class, ProcessInvalidations::class);
-        $events->listen(TaskReceived::class, ProcessInvalidations::class);
+        $received = [RequestReceived::class, TaskReceived::class];
 
         if ($config->get('recall.listeners.tick') ?? false) {
-            $events->listen(TickReceived::class, ProcessInvalidations::class);
+            $received[] = TickReceived::class;
         }
+
+        $events->listen($received, DrainInvalidations::class);
+        $this->app->booted(fn () => $events->listen($received, ProcessInvalidations::class));
 
         $events->listen(WorkerStopping::class, CloseConnections::class);
     }

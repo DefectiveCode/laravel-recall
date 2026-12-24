@@ -196,7 +196,7 @@ before.
 
 ### Redis Outages
 
-If Redis is unavailable, Recall reports the error once per worker, stops caching locally and tries to reconnect at the
+If Redis is unavailable, Recall reports the error once per worker for each outage, stops caching locally and tries to reconnect at the
 start of each request, task or job. Local caching resumes when the connection is restored.
 
 During an outage, requests that do not use the cache continue to work. Cache reads and writes fail with the same
