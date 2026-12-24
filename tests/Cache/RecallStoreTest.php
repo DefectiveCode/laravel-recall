@@ -11,6 +11,7 @@ use RuntimeException;
 use Mockery\MockInterface;
 use PHPUnit\Framework\TestCase;
 use Illuminate\Cache\RedisStore;
+use Illuminate\Cache\Repository;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Cache\Store;
 use DefectiveCode\Recall\RecallManager;
@@ -440,6 +441,22 @@ class RecallStoreTest extends TestCase
         $store->decrement('a');
         $store->forever('a', 1);
         $store->forget('b');
+    }
+
+    public function testItAddsThroughRedisInOneStep(): void
+    {
+        $redisStore = $this->redisStoreWithPrefix();
+        $redisStore->shouldReceive('add')->with('a', 1, 60)->twice()->andReturn(true, false);
+        $redisStore->shouldNotReceive('get', 'put');
+
+        $localCache = Mockery::mock(LocalCacheInterface::class);
+        $localCache->shouldNotReceive('get');
+        $localCache->shouldReceive('forget')->with('p:a')->twice();
+
+        $repository = new Repository(new RecallStore($redisStore, $localCache, $this->activeManager()));
+
+        $this->assertTrue($repository->add('a', 1, 60));
+        $this->assertFalse($repository->add('a', 1, 60));
     }
 
     public function testItForgetsTheLocalCopyWhenRedisThrows(): void

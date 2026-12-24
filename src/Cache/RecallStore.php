@@ -98,6 +98,15 @@ class RecallStore implements LockProvider, Store
         return $results;
     }
 
+    /**
+     * @param  string  $key
+     * @param  int  $seconds
+     */
+    public function add($key, mixed $value, $seconds): bool
+    {
+        return $this->thenForget(fn (): bool => $this->redisStore->add($key, $value, $seconds), [$key]);
+    }
+
     public function put($key, $value, $seconds): bool
     {
         return $this->thenForget(fn (): bool => $this->redisStore->put($key, $value, $seconds), [$key]);
