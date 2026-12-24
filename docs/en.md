@@ -265,7 +265,7 @@ sockets are not supported.
 When Recall is your default cache store and `cache.limiter` is not set, Recall sets `cache.limiter` to this Redis store,
 so Laravel's rate limiter counts directly in Redis. A counter that PhpRedis has compressed or serialized cannot be
 incremented, and Laravel only turns compression and serialization off for counters kept in its own Redis store. Without
-this, rate limits are never reached.
+this, a connection that uses PhpRedis compression or a serializer never reaches its rate limits.
 
 Recall does not change a `cache.limiter` value you have set. A rate limiter that you create yourself with a Recall store
 is not covered, so give it the Redis store instead.

@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace DefectiveCode\Recall\Tests;
 
+use Redis;
+use Illuminate\Support\Str;
 use Illuminate\Cache\Repository;
+use Illuminate\Cache\RateLimiter;
 use Illuminate\Events\Dispatcher;
 use Illuminate\Cache\CacheManager;
 use Illuminate\Queue\Events\Looping;
@@ -14,7 +17,10 @@ use Laravel\Octane\Events\TaskReceived;
 use Laravel\Octane\Events\WorkerStarting;
 use Illuminate\Queue\Events\JobProcessing;
 use Laravel\Octane\Events\RequestReceived;
+use DefectiveCode\Recall\Cache\RecallStore;
 use Illuminate\Queue\Events\WorkerStopping;
+use Orchestra\Testbench\Attributes\WithConfig;
+use PHPUnit\Framework\Attributes\DataProvider;
 use DefectiveCode\Recall\RecallServiceProvider;
 
 class RecallServiceProviderTest extends TestCase
@@ -174,6 +180,43 @@ class RecallServiceProviderTest extends TestCase
         $tables = config()->array('octane.tables');
         $this->assertSame($existing['example:1000'], $tables['example:1000']);
         $this->assertCount(3, $tables);
+    }
+
+    /**
+     * @param  array<string, int>  $options
+     */
+    #[WithConfig('cache.default', 'recall')]
+    #[WithConfig('cache.stores.recall', ['driver' => 'recall'])]
+    #[DataProvider('packedConnections')]
+    public function testItCountsRateLimiterHitsWhenRecallIsTheDefaultStore(array $options): void
+    {
+        config()->set('cache.stores.redis', ['driver' => 'redis', 'connection' => 'default']);
+        config()->set('database.redis.client', 'phpredis');
+        config()->set('database.redis.options', $options);
+        config()->set('database.redis.default', ['host' => '127.0.0.1', 'port' => 6379, 'database' => 0]);
+
+        $this->assertInstanceOf(RecallStore::class, cache()->getStore());
+
+        $limiter = app(RateLimiter::class);
+        $key = 'recall-limiter-'.Str::uuid();
+
+        $this->assertSame(1, $limiter->hit($key));
+        $this->assertSame(2, $limiter->hit($key));
+        $this->assertSame(3, $limiter->hit($key));
+        $this->assertTrue($limiter->tooManyAttempts($key, 3));
+
+        $limiter->clear($key);
+    }
+
+    /**
+     * @return array<string, array{array<string, int>}>
+     */
+    public static function packedConnections(): array
+    {
+        return [
+            'serializer' => [['serializer' => Redis::SERIALIZER_PHP]],
+            ...(defined('Redis::COMPRESSION_LZ4') ? ['compression' => [['compression' => Redis::COMPRESSION_LZ4]]] : []),
+        ];
     }
 
     public function testItPointsTheRateLimiterAtTheWrappedRedisStoreWhenRecallIsTheDefault(): void
