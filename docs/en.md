@@ -113,41 +113,59 @@ Recall automatically integrates with Laravel Octane when available:
 
 No additional configuration is required. The integration is automatic when Octane is installed.
 
-## Where Local Caching Happens
+## Where Values Are Cached
 
-Recall only caches locally in processes that also process invalidations:
+Recall only caches values locally in processes that stay running and can listen for changes:
 
-- **Octane workers**: activated on worker start and on every request or task.
-- **Queue daemon workers** (`queue:work`, Horizon workers): activated on the first queue loop, using a per-process
-  in-memory cache.
+| Process                                                 | Local cache                  |
+| ------------------------------------------------------- | ---------------------------- |
+| Octane workers                                          | APCu or Swoole Table         |
+| Queue workers (`queue:work`, Horizon)                   | PHP memory, one per worker   |
+| Artisan commands, the scheduler and `queue:work --once` | None, Redis is used directly |
 
-Everything else passes straight through to Redis with no local cache: artisan commands, `schedule:run`,
-Horizon's master and supervisor processes, and `queue:work --once`. A long-running process of your own can opt in; see
+To use local caching in your own long-running process, see
 [Manual Invalidation Processing](#manual-invalidation-processing).
 
 ## Queue Workers
 
-Queue daemon workers get their own in-memory local cache (regardless of `local_cache.driver`), bounded by
-`queue.max_entries` with least-recently-used eviction. Values are stored serialized, so jobs cannot mutate cached
-objects. Invalidations are processed on every worker loop and before every job, and a local hit inside a running job
-drains pending invalidations first, so a long job sees invalidations on a best-effort basis, bounded by invalidation
-delivery latency. A worker forked from an activated parent resets its local state and activates again on its next loop.
+Queue workers cache values locally by default. No extra setup is required, and you do not need APCu or Swoole.
 
-If Recall cannot receive invalidations, whether between jobs or in the middle of one, the worker reads and writes Redis
-directly and Recall retries on a later loop. Only the first failure of an outage is reported.
+Each worker keeps its own cache in PHP memory. The cache is not shared with other workers and is cleared when the worker
+stops. The `local_cache.driver` option only applies to Octane.
 
-Queue activation runs in a `Looping` listener. A third-party `Looping` listener that returns a non-null value stops
-Laravel's `until()` dispatch before Recall runs, and that worker then reads and writes Redis directly.
+By default, each worker stores up to 1,000 values. When the cache is full, the least recently used value is removed. You
+can change the limit in your `.env` file:
+
+```ini
+RECALL_QUEUE_MAX_ENTRIES=5000
+```
+
+A higher limit uses more memory in every worker, so keep it within the `--memory` limit of your queue workers.
+
+Recall checks for changes before each job and before each local read, so long-running jobs also see updated values. If
+Recall cannot listen for changes, such as during a Redis outage, the worker reads from Redis directly and tries again
+before a later job.
+
+To turn off local caching in queue workers:
+
+```ini
+RECALL_LISTEN_QUEUE=false
+```
+
+> **Note:** Recall starts caching when Laravel fires the `Looping` queue event. If your application has its own `Looping`
+> listener, make sure it does not return a value. Otherwise, Recall may not start and the worker will read from Redis
+> directly.
 
 ## Invalidation Connection
 
-Every process that caches locally opens its own Redis connection for invalidations, separate from Laravel's. Tracking is
-enabled on that connection, so Laravel reconnecting to Redis never affects it. If the invalidation connection drops,
-Recall notices the next time it processes invalidations, reconnects, and stops using what it had cached locally before.
+Each process that caches values locally opens a second Redis connection, which Redis uses to tell Recall when a key
+changes. This connection is separate from the one Laravel uses for reads and writes.
 
-Redis sends each of these connections a message for every change to a key under your cache store's prefix. If your
-application writes to the cache heavily, set `cache_prefixes` to limit both what is cached locally and how many messages
-Redis sends.
+If the connection is lost, Recall reconnects the next time it checks for changes and stops using the values it cached
+before.
+
+By default, Redis sends a message for every change to a key in your cache store. If your application writes to the cache
+often, use [`cache_prefixes`](#selective-caching-with-prefixes) to reduce the number of messages.
 
 # Configuration
 
@@ -234,20 +252,30 @@ same worker. Best for Swoole/OpenSwoole environments.
 **Configuration tips:**
 
 - `table_size`: Must be a power of 2 (e.g., 65536, 131072). Determines max number of entries.
-- `value_size`: Maximum bytes for serialized values (also caps the queue worker cache). Larger values are not stored locally and are read from Redis every time.
+- `value_size`: Maximum size of a cached value in bytes. Larger values are always read from Redis. This limit also applies to
+  queue workers.
 
-### Shared Table Mode
+### Shared Swoole Table
 
-By default each Octane worker builds its own Swoole Table, so every worker warms and holds its own copy. Set
-`RECALL_SHARED_TABLE=true` (swoole driver under Octane only) to use a single table shared by every worker on the server.
-Recall registers two Octane tables, `recall` and `recall_epochs`, in `octane.tables` for you; existing entries are kept.
+By default, each Octane worker has its own Swoole Table. A value cached by one worker is not available to the others, and
+each table uses its own memory.
 
-- Memory: one table per server instead of one per worker. `table_size` and `value_size` size that single table.
-- Correctness: a value that changed while it was being read from Redis is never served from the table, and a worker ignores
-  entries read before it started listening for invalidations. A new worker therefore re-reads each key once.
-- A full table skips the fill instead of failing the read.
-- Changing `shared`, `table_size` or `value_size` needs a full `octane:stop` and `octane:start`, not `octane:reload`.
-- Outside Octane, local caching only happens in queue daemon workers, which use their own in-memory cache.
+To share one table between all Octane workers on a server, set the following in your `.env` file:
+
+```ini
+RECALL_LOCAL_DRIVER=swoole
+RECALL_SHARED_TABLE=true
+```
+
+Recall adds the tables it needs to Octane for you. Stop and start Octane for the change to take effect. Running
+`octane:reload` is not enough. The same applies when you change `table_size` or `value_size`.
+
+When using a shared table:
+
+- `table_size` and `value_size` set the size of the one shared table.
+- If the table is full, new values are read from Redis until space is available.
+- A new worker reads each key from Redis once before using the shared copy, because the value may have changed before the
+  worker started.
 
 ## Octane Listeners
 
@@ -292,8 +320,8 @@ $manager = app(RecallManager::class);
 $manager->processInvalidations();
 ```
 
-The first call turns on local caching for the process. Call it regularly, such as once per loop, so the process keeps
-seeing changes.
+The first call turns on local caching for the process. Call this method regularly, such as once per loop, so Recall can
+remove values that have changed.
 
 ## Flushing Local Cache
 
@@ -306,7 +334,7 @@ $manager = app(RecallManager::class);
 $manager->flushLocalCache();
 ```
 
-With APCu or a shared Swoole Table, this clears the cache for every worker on the server.
+When using APCu or a shared Swoole Table, this clears the local cache for every Octane worker on the server.
 
 ## Connection Management
 
@@ -328,9 +356,9 @@ $manager->disconnect();
 
 ## Worker Request Limits
 
-Laravel Octane cycles workers after a configurable number of requests to prevent memory leaks. When a worker cycles, a
-per-worker Swoole Table is cleared, and with a shared table the new worker re-reads each key once. Increasing this limit
-allows Recall's local cache to persist longer, improving cache hit rates.
+Laravel Octane cycles workers after a configurable number of requests to prevent memory leaks. A new worker
+starts with an empty Swoole Table or, when using a shared table, reads each key from Redis once. Increasing this limit lets
+workers use their local cache for longer, which improves cache hit rates.
 
 In your `config/octane.php`:
 
